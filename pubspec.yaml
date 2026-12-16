@@ -1,0 +1,16 @@
+name: omr_scan
+description: "Scanned score recognition on the device: page image to playable song. Pure Dart plus the model bridge."
+version: 0.0.1
+publish_to: none
+environment:
+  sdk: ^3.12.1
+dependencies:
+  omr_core:
+    path: ../omr_core
+  omr_native:
+    path: ../omr_native
+  image: ^4.12.0
+  ffi: ^2.1.3
+  pdfium_dart: ^0.2.5
+dev_dependencies:
+  test: ^1.25.0
