@@ -23,7 +23,10 @@ class TieCheck {
 
   /// Candidates [checkStaffTies] rejects even while the experimental image-tie decisions are off.
   final Set<NoteOut> empty;
-  const TieCheck(this.decisions, this.unmapped, [this.probes = const [], this.empty = const {}]);
+
+  /// Ties plainly drawn between two notes of one pitch that the reader did not propose.
+  final Set<NoteOut> drawn;
+  const TieCheck(this.decisions, this.unmapped, [this.probes = const [], this.empty = const {}, this.drawn = const {}]);
 }
 
 /// New ties remain disabled until independently calibrated on judged scans.
@@ -67,7 +70,10 @@ class _Group {
   final double left, right;
   final String clef;
   final int line, measure;
-  const _Group(this.notes, this.left, this.right, this.clef, this.line, this.measure);
+
+  /// Every head of the measure was found, so each note's own tie can be judged.
+  final bool exact;
+  const _Group(this.notes, this.left, this.right, this.clef, this.line, this.measure, this.exact);
   double get x => (left + right) / 2;
 }
 
@@ -77,7 +83,7 @@ TieCheck checkStaffTies(Binary binary, ScanStaff staff, List<TieMeasure> measure
   final probes = <TieProbe>[];
   final mask = _LineMask(binary, staff);
   final decisions = <NoteOut, bool>{};
-  final emptyNotes = <NoteOut>{};
+  final emptyNotes = <NoteOut>{}, drawn = <NoteOut>{};
   final unmapped = <int, String>{};
   _Group? previous;
   for (final measure in measures) {
@@ -96,8 +102,6 @@ TieCheck checkStaffTies(Binary binary, ScanStaff staff, List<TieMeasure> measure
     String? reason;
     if (clusters.length != sounding.length) {
       reason = '${sounding.length} groups, ${clusters.length} head clusters';
-    } else if (List.generate(sounding.length, (i) => i).any((i) => sounding[i].length != clusters[i].length)) {
-      reason = 'head count differs within a chord';
     } else if (sounding.expand((g) => g).any((n) => n.writtenStep == null)) {
       reason = 'missing written pitch';
     } else if (!{'G', 'F', 'C'}.contains(measure.clef)) {
@@ -108,7 +112,11 @@ TieCheck checkStaffTies(Binary binary, ScanStaff staff, List<TieMeasure> measure
       previous = null;
       continue;
     }
+    // A chord missing a head (merged or displaced) still stands where its column stands: enough to see a slur.
+    final exact = List.generate(sounding.length, (i) => i).every((i) => sounding[i].length == clusters[i].length);
+    if (!exact) unmapped[measure.index] = 'head count differs within a chord';
     if (measure.groups.isEmpty) previous = null;
+    final earlier = <_Group>[];
     var i = 0;
     for (final notes in measure.groups) {
       if (notes.isEmpty) {
@@ -123,13 +131,54 @@ TieCheck checkStaffTies(Binary binary, ScanStaff staff, List<TieMeasure> measure
         measure.clef,
         measure.line,
         measure.index,
+        exact,
       );
       final before = previous;
+      // One voice's held note meets its partner past the other voice's notes (쉼 m005: a half tied over an eighth).
+      if (exact) {
+        for (final from in earlier) {
+          if (identical(from, before)) continue;
+          for (final note in from.notes) {
+            if (note.tie || note.start + note.duration != notes.first.start) continue;
+            final partners = notes.where((n) => n.pitch == note.pitch).toList();
+            if (partners.length != 1) continue;
+            if (_tieDrawn(staff, mask, from, group, _headY(staff, from, note), _headY(staff, group, partners.single))) {
+              drawn.add(note);
+            }
+          }
+        }
+      }
+      earlier.add(group);
       if (before != null) {
         final checked = <(NoteOut, double, double, _Evidence)>[];
         for (final note in before.notes) {
           final matches = group.notes.where((n) => n.pitch == note.pitch).toList();
           if (matches.length != 1) continue;
+          if (!(before.exact && group.exact)) {
+            if (note.tie &&
+                _slurInstead(
+                  staff,
+                  mask,
+                  before,
+                  group,
+                  _headY(staff, before, note),
+                  _headY(staff, group, matches.single),
+                )) {
+              emptyNotes.add(note);
+            }
+            continue;
+          }
+          if (!note.tie &&
+              _tieDrawn(
+                staff,
+                mask,
+                before,
+                group,
+                _headY(staff, before, note),
+                _headY(staff, group, matches.single),
+              )) {
+            drawn.add(note);
+          }
           if (!note.tie && !addImageTies && !diagnostics) {
             decisions[note] = false;
             continue;
@@ -162,16 +211,22 @@ TieCheck checkStaffTies(Binary binary, ScanStaff staff, List<TieMeasure> measure
         // (then half the path seen empty is enough).
         // Short ties of outer notes pushed out by articulations look the same, so they are kept.
         final siblingArc = checked.any((c) => c.$4.arc);
+        final slurred = {
+          for (final (note, yA, yB, _) in checked)
+            if (note.tie && _slurInstead(staff, mask, before, group, yA, yB)) note,
+        };
         for (final (note, yA, yB, evidence) in checked) {
           final absent = evidence.clean && !evidence.arc;
           final empty =
+              slurred.contains(note) ||
+              note.tie && gap >= 4 && evidence.coverage < 0.05 && _plainlyEmpty(staff, mask, before, group, yA, yB) ||
               note.tie &&
-              (absent && gap >= 3 ||
-                  before.notes.length > 1 &&
-                      evidence.coverage < 0.05 &&
-                      evidence.observable >= (gap >= 5 ? 0.45 : 0.9) &&
-                      evidence.longestMiss >= 2 &&
-                      (siblingArc || gap >= 5));
+                  (absent && gap >= 3 ||
+                      before.notes.length > 1 &&
+                          evidence.coverage < 0.05 &&
+                          evidence.observable >= (gap >= 5 ? 0.45 : 0.9) &&
+                          evidence.longestMiss >= 2 &&
+                          (siblingArc || gap >= 5));
           final decision = note.tie ? evidence.arc || !evidence.clean && !empty : addImageTies && evidence.arc;
           decisions[note] = decision;
           if (empty) emptyNotes.add(note);
@@ -212,7 +267,134 @@ TieCheck checkStaffTies(Binary binary, ScanStaff staff, List<TieMeasure> measure
       previous = group;
     }
   }
-  return TieCheck(decisions, unmapped, probes, emptyNotes);
+  return TieCheck(decisions, unmapped, probes, emptyNotes, drawn);
+}
+
+/// How much of the stretch past the right head has thin ink where a curve ending at [y] would run on.
+double _goesOn(_LineMask mask, double x1, double u, double side, double y) {
+  var on = 0, n = 0;
+  for (var x = (x1 + 0.6 * u).round(); x <= x1 + 1.8 * u; x++) {
+    n++;
+    for (var d = -0.4 * u; d <= 1.3 * u; d++) {
+      if (mask.thin(x, (y + side * d).round(), 0) ?? false) {
+        on++;
+        break;
+      }
+    }
+  }
+  return n == 0 ? 0 : on / n;
+}
+
+/// The best level curve from the note at [yA] to its partner at [yB], on either side of them: where a tie runs.
+(_Fit, double) _tieFit(_LineMask mask, double x0, double x1, double u, double yA, double yB) {
+  var best = _Fit.none, side = -1.0;
+  for (final s in const [-1.0, 1.0]) {
+    final f = _fit(mask, x0, x1, u, s, (yA + s * 0.05 * u, yA + s * 1.0 * u), yB - yA, 0.35 * u, 1.4 * u);
+    if (f.score > best.score) (best, side) = (f, s);
+  }
+  return (best, side);
+}
+
+/// Whether nothing like a curve runs between the two heads, on paper clear of staff lines (넉넉히 m033: a ledger-line
+/// note struck again).
+bool _plainlyEmpty(ScanStaff staff, _LineMask mask, _Group a, _Group b, double yA, double yB) {
+  final (tie, _) = _tieFit(mask, a.right, b.left, staff.averageUnitSize, yA, yB);
+  return tie.score > 0 && tie.score < 0.1 && tie.seen >= 0.85;
+}
+
+/// Whether a tie the reader missed is plainly drawn: a whole curve from head to head that no straight line
+/// explains (a staff line, a hairpin, the flat middle of a longer slur) and that ends at the second head.
+bool _tieDrawn(ScanStaff staff, _LineMask mask, _Group a, _Group b, double yA, double yB) {
+  final u = staff.averageUnitSize, x0 = a.right, x1 = b.left;
+  // Between heads closer than that, bits of staff line and beam pass for a curve (넉넉히 m010).
+  if (x1 - x0 < 4 * u) return false;
+  final (tie, side) = _tieFit(mask, x0, x1, u, yA, yB);
+  // A flat one is the edge of a beam or a staff line (기쁘다 m017), a patchy one bits of both (오라 m020).
+  if (tie.score < 0.95 || tie.seen < 0.3 || tie.bow < 0.5 * u) return false;
+  // Half hidden by staff lines, a flat curve cannot be told from them; a deep one can (쉼 m005, m007).
+  if (tie.seen < 0.6 && tie.bow < 0.7 * u) return false;
+  final line = _fit(mask, x0, x1, u, side, (tie.yA - 0.4 * u, tie.yA + side * u), yB - yA, 0.35 * u, 0);
+  return tie.score - line.score >= 0.25 && _goesOn(mask, x1, u, side, tie.yB) < 0.5;
+}
+
+/// Whether the curve drawn between two chords is a slur of their outer notes, not the tie of the note at
+/// [yA] (left chord) and [yB] (right chord). A tie is level and hugs its own head; a slur leaves the left
+/// chord's top or bottom note and lands on the right chord's, so it is tilted or lies beyond another note.
+bool _slurInstead(ScanStaff staff, _LineMask mask, _Group a, _Group b, double yA, double yB) {
+  final u = staff.averageUnitSize;
+  final x0 = a.right, x1 = b.left;
+  if (x1 - x0 < 1.5 * u) return false;
+  final ya = [for (final n in a.notes) _headY(staff, a, n)]..sort();
+  final yb = [for (final n in b.notes) _headY(staff, b, n)]..sort();
+  final (tie, _) = _tieFit(mask, x0, x1, u, yA, yB);
+  var slur = _Fit.none;
+  for (final side in const [-1.0, 1.0]) {
+    final from = side < 0 ? ya.first : ya.last, to = side < 0 ? yb.first : yb.last;
+    // One pitch at both ends: that curve is a tie, and the ties of a chord come together.
+    if ((to - from - (yB - yA)).abs() < 0.3 * u) continue;
+    final f = _fit(mask, x0, x1, u, side, (from + side * 0.2 * u, from + side * 1.9 * u), to - from, 1.1 * u, 2.6 * u);
+    if (f.score > slur.score) slur = f;
+  }
+  return slur.score >= 0.65 && slur.seen >= 0.4 && slur.score - tie.score >= (slur.score >= 0.75 ? 0.3 : 0.5);
+}
+
+class _Fit {
+  /// Share of the visible columns whose ink lies on the curve, and the share of columns visible at all.
+  final double score, seen, yA, yB, bow;
+  const _Fit(this.score, this.seen, this.yA, this.yB, this.bow);
+  static const none = _Fit(0, 0, 0, 0, 0);
+}
+
+/// The best thin curve from x0 to x1 bowing to [side] whose left end lies in [from] and whose right end is
+/// [drop] lower than the left, give or take [slack].
+_Fit _fit(
+  _LineMask mask,
+  double x0,
+  double x1,
+  double u,
+  double side,
+  (double, double) from,
+  double drop,
+  double slack,
+  double maxBow,
+) {
+  final step = math.max(1.0, u / 8), tolerance = math.max(1, (0.1 * u).round());
+  final lo = math.min(from.$1, from.$2), hi = math.max(from.$1, from.$2);
+  final a = x0.ceil() + 1, b = x1.floor() - 1;
+  final columns = [for (var x = a; x <= b; x += math.max(1, (b - a) ~/ 48)) x];
+  var best = _Fit.none;
+  for (var y0 = lo; y0 <= hi; y0 += step) {
+    for (var y1 = y0 + drop - slack; y1 <= y0 + drop + slack; y1 += step) {
+      for (
+        var bow = maxBow == 0 ? 0.0 : (0.07 * (x1 - x0)).clamp(0.3 * u, 0.9 * u).toDouble();
+        bow <= maxBow;
+        bow += step
+      ) {
+        // Long slurs are flatter than a parabola.
+        for (final flat in const [false, true]) {
+          var on = 0, seen = 0;
+          for (final x in columns) {
+            final t = (x - x0) / (x1 - x0), m = 2 * t - 1;
+            final y = (y0 + (y1 - y0) * t + side * bow * (1 - (flat ? m * m * m * m : m * m))).round();
+            switch (mask.thin(x, y, tolerance)) {
+              case true:
+                on++;
+                seen++;
+              case false:
+                seen++;
+              case null:
+            }
+          }
+          if (seen < 0.3 * columns.length) continue;
+          final score = on / seen;
+          if (score > best.score || score == best.score && seen > best.seen * columns.length) {
+            best = _Fit(score, seen / columns.length, y0, y1, bow);
+          }
+        }
+      }
+    }
+  }
+  return best;
 }
 
 /// Interpolate all five lines, including sloped/curved grids, at the requested x.
@@ -268,6 +450,36 @@ class _LineMask {
       b++;
     }
     return b - a + 1;
+  }
+
+  /// Whether the ink at the pixel is the blurred edge of a staff line.
+  bool _onLine(int x, int y) {
+    for (var d = 1; d <= 3; d++) {
+      for (final s in const [-1, 1]) {
+        if (at(x, y + s * d) == 'staff' && [for (var k = 0; k < d; k++) ink(x, y + s * k)].every((v) => v)) return true;
+      }
+    }
+    return false;
+  }
+
+  final _thin = <int, bool?>{};
+
+  /// Whether a thin stroke lies within [tolerance] of the pixel; null where a staff or ledger line hides it.
+  bool? thin(int x, int row, int tolerance) {
+    final key = row * binary.w + x;
+    if (_thin.containsKey(key)) return _thin[key];
+    bool? answer = false;
+    for (var dy = 0; dy <= tolerance && answer != true; dy++) {
+      for (final y in {row - dy, row + dy}) {
+        if (at(x, y) != null || _onLine(x, y)) {
+          answer = null;
+        } else if (ink(x, y) && vertical(x, y) <= math.max(3, 0.45 * staff.averageUnitSize)) {
+          answer = true;
+          break;
+        }
+      }
+    }
+    return _thin[key] = answer;
   }
 
   final _cache = <int, String?>{};

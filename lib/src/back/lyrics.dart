@@ -11,6 +11,7 @@ import '../types.dart' show ScanStaff;
 import 'align_onsets.dart' show npMedianOf;
 import 'common_hangul.dart';
 import 'notation.dart' show NoteOut;
+import 'one_stem.dart' show clefStep;
 import 'parts.dart';
 
 bool _hangul(int code) => code >= 0xAC00 && code <= 0xD7A3;
@@ -192,12 +193,45 @@ const _notSung = {
   'lento',
   'dolce',
   'espress',
+  'evenly',
+  'divide',
+  'ethereal',
+  'majestically',
+  'broadly',
+  'broader',
+  'slower',
+  'faster',
+  'forcefully',
+  'expressively',
+  'warmth',
+  'loco',
+  'cued',
+  'sop',
   'cantabile',
   'senza',
   'con',
   'ped',
   'rh',
   'lh',
+};
+
+/// Sung sounds and cries that can stand alone.
+const _calls = {
+  'oh',
+  'o',
+  'ah',
+  'uh',
+  'uhm',
+  'um',
+  'oo',
+  'ooh',
+  'hm',
+  'hmm',
+  'woo',
+  'la',
+  'amen',
+  'hallelujah',
+  'alleluia',
 };
 
 /// A one-letter word that is sung (I need Thee, a, O).
@@ -228,6 +262,9 @@ List<(int, int)> lyricUnits(List<int> runes) {
             (t.length >= 3 && _notSung.contains(t.replaceAll(RegExp('[^a-z]'), ''))),
       );
   final small = RegExp('[a-z]').hasMatch(whole);
+  // Chord symbols alone (Am, Em Dsus).
+  final chords = RegExp(r'^[A-G](m|maj|sus|dim|aug|add)+$|^sus$');
+  if (whole.trim().split(RegExp(r'\s+')).every(chords.hasMatch)) return const [];
   final out = <(int, int)>[];
   var i = 0;
   while (i < runes.length) {
@@ -271,6 +308,35 @@ List<(int, int)> lyricUnits(List<int> runes) {
   return out;
 }
 
+/// An English piece without the capitals OCR puts inside it where a small letter looks like its capital (aS, WOn, tO).
+String _cased(String word) {
+  if (!RegExp(r'^[A-Za-z]+$').hasMatch(word) || word == word.toUpperCase()) return word;
+  final rest = word.substring(1).toLowerCase();
+  return (RegExp('^[a-z]').hasMatch(word) ? word[0] : word[0].toUpperCase()) + rest;
+}
+
+/// The English words the page prints with hyphens between their syllables (Chris-tian), joined, and the syllables'
+/// first and last letters: where another reading of the word lost its hyphen it is sung on as many notes.
+Map<String, List<(int, int)>> _dividedWords(List<Map> texts) {
+  final out = <String, List<(int, int)>>{};
+  for (final t in texts) {
+    for (final m in RegExp("[A-Za-z']+(?: ?- ?[A-Za-z']+)+").allMatches(t['text'] as String? ?? '')) {
+      final pieces = m[0]!.toLowerCase().split(RegExp(' ?- ?'));
+      var at = 0;
+      out[pieces.join()] ??= [for (final p in pieces) (at, (at += p.length) - 1)];
+    }
+  }
+  return out;
+}
+
+/// Whether OCR read a text upside down ([points]: its box from the text's own top left corner on): marks and pieces of
+/// neighbouring syllables, never a line of words.
+bool _upsideDown(List<(double, double)> points) {
+  if (points.length < 4) return false;
+  final dx = points[1].$1 - points[0].$1, dy = points[1].$2 - points[0].$2;
+  return dx < 0 && dx.abs() >= dy.abs();
+}
+
 /// The sung units of a page's OCR texts (see [lyricUnits]). A text's own character spans are used
 /// when OCR gave them; otherwise its characters are spread evenly across its box. Spaces and dashes
 /// carry no usable span, so only the units' spans are checked.
@@ -287,16 +353,23 @@ List<PageSyllable> pageSyllables(List<Map> texts) {
     for (final MapEntry(:key, :value) in inks.entries)
       if (key != 'k' && value >= 0.15 * total) key,
   };
+  final divided = _dividedWords(texts);
   for (final (reading, t) in texts.indexed) {
     final text = t['text'] as String? ?? '';
     final points = [
       for (final p in (t['box'] as List? ?? const []).cast<List>())
         ((p[0] as num).toDouble(), (p[1] as num).toDouble()),
     ];
-    if (text.isEmpty || points.isEmpty) continue;
+    if (text.isEmpty || points.isEmpty || _upsideDown(points)) continue;
     final bar = const {'|', '1', 'l', 'ㅣ'}.contains(text.trim());
     final runes = bar ? 'I'.runes.toList() : text.runes.toList();
-    final units = lyricUnits(runes);
+    final units = [
+      for (final (a, b) in lyricUnits(runes))
+        if (divided[String.fromCharCodes(runes.sublist(a, b + 1)).toLowerCase()] case final pieces?)
+          for (final (from, to) in pieces) (a + from, a + to)
+        else
+          (a, b),
+    ];
     if (units.isEmpty) continue;
     final x0 = points.map((p) => p.$1).reduce(math.min), x1 = points.map((p) => p.$1).reduce(math.max);
     final y0 = points.map((p) => p.$2).reduce(math.min), y1 = points.map((p) => p.$2).reduce(math.max);
@@ -338,7 +411,7 @@ List<PageSyllable> pageSyllables(List<Map> texts) {
       final (l, r) = own ? unitSpans[u] : (x0 + (x1 - x0) * a / runes.length, x0 + (x1 - x0) * (b + 1) / runes.length);
       out.add(
         PageSyllable(
-            String.fromCharCodes(runes.sublist(a, b + 1)),
+            _cased(String.fromCharCodes(runes.sublist(a, b + 1))),
             (l + r) / 2,
             y,
             y1 - y0,
@@ -549,6 +622,41 @@ Map<int, double> _onsetColumns(MeasureRecord m, int staff, int local, double sp,
   return out;
 }
 
+/// [syllables] without the texts read from the noteheads of [system] (으으으으으 in the tenor notes over the bass staff):
+/// most of such a text's letters stand on printed heads, where no word can be.
+List<PageSyllable> _offHeads(List<PageSyllable> syllables, List<MeasureRecord> system) {
+  final heads = <(double, double, double)>[];
+  for (final (i, m) in system.indexed) {
+    for (final (local, span) in (m.staffSpans ?? const <List<double>>[]).indexed) {
+      if (local >= m.staves.length) break;
+      final staff = m.staves[local], sp = (span[1] - span[0]) / 4;
+      final (sign, line, _, _) = m.attributes[staff] ?? ('', 0, 0, 0);
+      final reference = clefStep[sign];
+      if (sp <= 0 || reference == null) continue;
+      final xs = _onsetColumns(m, staff, local, sp, first: i == 0);
+      for (final n in m.notes) {
+        final step = n.writtenStep, x = xs[n.start];
+        if (n.staff != staff || step == null || x == null) continue;
+        heads.add((x, span[1] - (line - 1) * sp - (step - reference) * sp / 2, sp));
+      }
+    }
+  }
+  final total = <int, int>{}, on = <int, int>{};
+  for (final s in syllables) {
+    total.update(s.reading, (n) => n + 1, ifAbsent: () => 1);
+    if (heads.any((h) {
+      final (x, y, sp) = h;
+      return x > s.left - 0.3 * sp && x < s.right + 0.3 * sp && (y - s.y).abs() < 0.5 * s.size + 0.2 * sp;
+    })) {
+      on.update(s.reading, (n) => n + 1, ifAbsent: () => 1);
+    }
+  }
+  return [
+    for (final s in syllables)
+      if (total[s.reading]! < 2 || (on[s.reading] ?? 0) < 0.6 * total[s.reading]!) s,
+  ];
+}
+
 /// Parts that sing one rhythm in a measure sing one text: where two lines of a verse have the same
 /// onsets and differ in a few look-alike Hangul syllables, the syllable the song sings more often
 /// (more than twice as often, and three times at least) is the reading (할럴투야 under the tenor
@@ -747,6 +855,8 @@ void attachScanLyrics(List<MeasureRecord> written, List<Map> Function(int page) 
     for (final page in {for (final m in written) m.page}) page: pageSyllables(pageTexts(page)),
   };
   _settleInks(syllablesOf.values);
+  final units = syllablesOf.values.expand((v) => v), english = units.where((s) => !_hangul(s.text.runes.first)).length;
+  final korean = units.length >= 100 && english < 0.1 * units.length;
   // Lines printed above their staff, each syllable on a note: (staff, [(measure, onset, syllable)]).
   final overhead = <(int, List<(int, int, PageSyllable)>)>[];
   for (final entry in bySystem.entries) {
@@ -757,7 +867,7 @@ void attachScanLyrics(List<MeasureRecord> written, List<Map> Function(int page) 
     final first = written[ws.first];
     final spans = first.staffSpans;
     if (spans == null || spans.isEmpty) continue;
-    final syllables = syllablesOf[first.page]!;
+    final syllables = _offHeads(syllablesOf[first.page]!, [for (final wi in ws) written[wi]]);
     if (syllables.isEmpty) continue;
     final left = ws.map((wi) => written[wi].box[0]).reduce(math.min);
     final right = ws.map((wi) => written[wi].box[2]).reduce(math.max);
@@ -861,8 +971,9 @@ void attachScanLyrics(List<MeasureRecord> written, List<Map> Function(int page) 
             if (first != null) {
               if (first.text != s.text) first.disputed = true;
               // Only a reading of the same ink votes: spans spread over a reading's box can put the
-              // neighbour's syllable half over this one (여그대는 voting 대 for 그).
-              if ((first.x - s.x).abs() < 0.3 * math.max(first.right - first.left, s.right - s.left)) {
+              // neighbour's syllable half over this one (여그대는 voting 대 for 그). The same syllable is the same ink.
+              if (first.text == s.text ||
+                  (first.x - s.x).abs() < 0.3 * math.max(first.right - first.left, s.right - s.left)) {
                 first.votes.update(s.text, (v) => v + s.score, ifAbsent: () => s.score);
                 first.others.addAll({s.text, ...s.others});
               }
@@ -890,6 +1001,37 @@ void attachScanLyrics(List<MeasureRecord> written, List<Map> Function(int page) 
             ..disputed = s.disputed
             ..ink = s.ink;
         }
+        // One syllable spanned half a syllable apart by two readings (를 and 를 of 예수가 우리를) stands twice: where no
+        // single reading has it twice there, and one that runs past both places has it once, it is one.
+        bool printedTwice(PageSyllable a, PageSyllable b) {
+          final low = math.min(a.x, b.x) - a.size, high = math.max(a.x, b.x) + a.size;
+          var once = false;
+          for (final read in byReading.values) {
+            final line = read.where((o) => sameLine(o, a)).toList();
+            final there = line.where((o) => o.text == a.text && o.x > low && o.x < high).length;
+            if (there > 1) return true;
+            once =
+                once ||
+                there == 1 &&
+                    line.length > 1 &&
+                    line.any((o) => o.left <= math.min(a.x, b.x) + 0.5 * a.size) &&
+                    line.any((o) => o.right >= math.max(a.x, b.x) - 0.5 * a.size);
+          }
+          return !once;
+        }
+
+        double weightOf(PageSyllable s) => s.votes.values.fold(0.0, (a, b) => a + b);
+        final twice = <PageSyllable>{};
+        for (final (i, a) in region.indexed) {
+          for (final b in region.skip(i + 1)) {
+            if (twice.contains(a) || twice.contains(b) || a.text != b.text || !_hangul(a.text.runes.first)) continue;
+            if ((a.x - b.x).abs() > 1.4 * math.max(a.size, b.size) || !sameLine(a, b) || printedTwice(a, b)) continue;
+            final (kept, gone) = weightOf(b) > weightOf(a) ? (b, a) : (a, b);
+            kept.others.addAll(gone.others);
+            twice.add(gone);
+          }
+        }
+        region.removeWhere(twice.contains);
         region.sort((a, b) => a.y.compareTo(b.y));
         // A reading whose box takes in more than its line (주님의 동산 boxed over two tightly stacked
         // verses) would chain the verses: a syllable joins a line it shares with a third of it.
@@ -985,6 +1127,11 @@ void attachScanLyrics(List<MeasureRecord> written, List<Map> Function(int page) 
             if (!s.bar || (words >= 2 && !atBarline(s))) ..._splitOverNotes(s, [for (final c in cols) c.$1]),
         ];
         if (line.isEmpty) continue;
+        // In a song sung in Korean, one English piece alone in its row is a mark read as letters, unless it is a sound
+        // choirs sing.
+        if (korean && line.length == 1 && latin(line.single) && !_calls.contains(line.single.text.toLowerCase())) {
+          continue;
+        }
         // Onset x is only estimated: allow a wide reach and let the order do the work. Leaving a
         // syllable out costs far more than placing it a little off, so a line's syllables shift
         // along its notes rather than drop (measured on the lyric bench: 8.3% → 4.9% errors).

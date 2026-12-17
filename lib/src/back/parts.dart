@@ -23,12 +23,21 @@ class Descriptor {
   final bool plainTreble;
   final (String, int, int) clef;
   final double? pitch;
-  Descriptor(this.name, this.role, this.piano, this.clef, this.plainTreble, this.pitch);
-  Descriptor copy() => Descriptor(name, role, piano, clef, plainTreble, pitch);
+
+  /// Whether the staff stands under the choir's bracket; null when the system shows none.
+  final bool? inChoir;
+  Descriptor(this.name, this.role, this.piano, this.clef, this.plainTreble, this.pitch, {this.inChoir});
+  Descriptor copy() => Descriptor(name, role, piano, clef, plainTreble, pitch, inChoir: inChoir);
 }
 
 /// [openingClef]: the staff's clef is the one it opens with ([ParsedStaff.staffClef]), not raster.py's last.
-Descriptor staffDescriptor(ParsedStaff parsed, StaffLabel label, bool piano, {bool openingClef = false}) {
+Descriptor staffDescriptor(
+  ParsedStaff parsed,
+  StaffLabel label,
+  bool piano, {
+  bool openingClef = false,
+  bool? inChoir,
+}) {
   final clef = openingClef ? parsed.staffClef : parsed.clef;
   final pitches = [
     for (final m in parsed.measures)
@@ -42,6 +51,7 @@ Descriptor staffDescriptor(ParsedStaff parsed, StaffLabel label, bool piano, {bo
     clefAttrs(clef),
     clef == null || _plainTreble.hasMatch(clef),
     pitches.isEmpty ? null : npMedian(pitches),
+    inChoir: inChoir,
   );
 }
 
@@ -75,6 +85,9 @@ List<int?> matchParts(List<Descriptor> staves, List<Descriptor> parts, {Set<Stri
     }
     var value = (a.role != null && a.role == b.role ? -10.0 : 0.0) + elsewhere;
     value += a.clef != b.clef ? 3 : 0;
+    // A line above the choir's bracket (a solo, the congregation) is none of the choir's staves, even where a choir
+    // staff takes another clef for a while (주의 동산으로 m029: the men in the treble clef).
+    if (!a.piano && a.inChoir != null && b.inChoir != null && a.inChoir != b.inChoir) value += 5;
     if (a.pitch != null && b.pitch != null) {
       final d = (a.pitch! - b.pitch!).abs() / 12;
       value += d < 2 ? d : 2;
@@ -228,21 +241,36 @@ void _spreadBraces(List<SystemRecord> systems) {
   for (final s in systems) {
     (groups[shape(s)] ??= []).add(s);
   }
+  bool braced(SystemRecord s, int i) {
+    final d = s.descriptors;
+    return d[i].piano && d[i + 1].piano && (i == 0 || !d[i - 1].piano) && (i + 2 == d.length || !d[i + 2].piano);
+  }
+
+  (String, String) hands(SystemRecord s, int i) => (s.descriptors[i].clef.$1, s.descriptors[i + 1].clef.$1);
+
+  // How often the song shows its piano at the foot of a system: there, one brace in a system of a rarer shape is enough
+  // (주께 영광 p8, whose braces the copy cut off).
+  final foot = <(String, String), int>{};
+  for (final s in systems) {
+    final n = s.descriptors.length;
+    if (n > 2 && braced(s, n - 2)) foot.update(hands(s, n - 2), (c) => c + 1, ifAbsent: () => 1);
+  }
   for (final group in groups.values) {
     final n = group.first.descriptors.length;
     for (var i = 0; i + 1 < n; i++) {
-      bool braced(SystemRecord s) {
-        final d = s.descriptors;
-        return d[i].piano && d[i + 1].piano && (i == 0 || !d[i - 1].piano) && (i + 2 == n || !d[i + 2].piano);
-      }
-
-      if (group.where(braced).length < 2) continue;
-      final hands = (group.first.descriptors[i].clef.$1, group.first.descriptors[i + 1].clef.$1);
-      piano.add(hands);
+      final pair = hands(group.first, i);
+      final seen = group.where((s) => braced(s, i)).length;
+      if (seen < 2 && !(seen == 1 && n > 2 && i == n - 2 && foot[pair]! > 2)) continue;
+      piano.add(pair);
       for (final s in group) {
         if (s.sung || s.descriptors[i].piano || s.descriptors[i + 1].piano) continue;
-        final pair = [s.descriptors[i], s.descriptors[i + 1]];
-        if (pair.any((d) => d.role != null)) continue;
+        if (s.descriptors[i].role != null || s.descriptors[i + 1].role != null) continue;
+        // A system with words has the one piano: a brace seen over two other staves here, and on none of the other
+        // systems, is the choir's bracket with a copier's specks beside it (주님 기뻐하시리 m029).
+        for (var j = 0; s.worded == true && j + 1 < n; j++) {
+          if ((j - i).abs() < 2 || !braced(s, j) || group.where((x) => braced(x, j)).length > 1) continue;
+          _setPiano(s, [j, j + 1], piano: false);
+        }
         _setPiano(s, [i, i + 1]);
       }
     }
@@ -270,11 +298,11 @@ void _trebleBelowBass(List<SystemRecord> systems) {
   }
 }
 
-void _setPiano(SystemRecord s, List<int> staves) {
+void _setPiano(SystemRecord s, List<int> staves, {bool piano = true}) {
   for (final k in staves) {
-    s.descriptors[k].piano = true;
+    s.descriptors[k].piano = piano;
     for (final measure in s.measures) {
-      measure.piano = [...measure.piano]..[k] = true;
+      measure.piano = [...measure.piano]..[k] = piano;
     }
   }
 }
@@ -397,6 +425,7 @@ List<Descriptor> globalParts(List<SystemRecord> systems, {bool harmonizePiano = 
                 d.clef,
                 d.plainTreble,
                 pitches.isEmpty ? null : npMedian(pitches),
+                inChoir: d.inChoir,
               );
             }(),
         ],
@@ -410,7 +439,15 @@ List<Descriptor> globalParts(List<SystemRecord> systems, {bool harmonizePiano = 
         final j = mapping[k];
         final p = parts[j ?? 0];
         if (j != null)
-          reference[j] = Descriptor(p.name, p.role, p.piano, p.clef, p.plainTreble, staves[k].pitch ?? p.pitch);
+          reference[j] = Descriptor(
+            p.name,
+            p.role,
+            p.piano,
+            p.clef,
+            p.plainTreble,
+            staves[k].pitch ?? p.pitch,
+            inChoir: p.inChoir,
+          );
       }
     });
     together.forEach((layout, staves) => pooled[layout] = matchParts(staves, reference));
@@ -445,6 +482,12 @@ List<Descriptor> globalParts(List<SystemRecord> systems, {bool harmonizePiano = 
     if (labeled || !lastByLayout.containsKey(layout)) lastByLayout[layout] = mapping;
     if (mapping.any((m) => m == null)) throw StateError('could not map all system staves to global parts');
     system.mapping = mapping.cast<int>().toList();
+  }
+  for (final p in parts) {
+    // Named as well, so that it does not count among the choir's unnamed staves.
+    if (p.piano || p.inChoir != false || p.name.isNotEmpty || p.role != null) continue;
+    p.name = '솔로';
+    p.role = 'SOLO';
   }
   return parts;
 }
@@ -500,6 +543,8 @@ Map<MeasureRecord, List<int>> sectionMappings(
       for (var k = 0; k < s.mapping.length; k++) {
         final g = s.mapping[k];
         switch (marks[(si, mi, k)]) {
+          case 'SOLO' when parts[g].role == 'SOLO':
+            break; // the staff is the soloist's already
           case 'SOLO':
             active[g] = soloOf[g] ??= () {
               final d = s.descriptors[k];

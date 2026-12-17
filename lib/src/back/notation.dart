@@ -645,6 +645,59 @@ List<int> _partition(List<double> values, List<double> targets) {
   return best(0, 0).$2;
 }
 
+/// [symbols] with the signature read in or after measure [from] put right to [key]: the notes the reader altered for the
+/// signature it took it for follow the right one. Pitches in [kept] stay as read.
+List<StaffSymbol> withKeyFrom(List<StaffSymbol> symbols, int from, int key, {Set<String> kept = const {}}) {
+  int lift(int key, String letter) => key > 0 && 'FCGDAEB'.substring(0, key.clamp(0, 7)).contains(letter)
+      ? 1
+      : key < 0 && 'BEADGCF'.substring(0, (-key).clamp(0, 7)).contains(letter)
+      ? -1
+      : 0;
+  var measure = 0;
+  int? read;
+  final out = <StaffSymbol>[];
+  for (final s in symbols) {
+    if (isMeasureBarline(s.rhythm)) measure++;
+    final signature = keySignature(s.rhythm);
+    if (signature != null && measure >= from) read = signature;
+    final wrong = read != null && read != key;
+    final misled =
+        wrong &&
+        s.rhythm.startsWith('note') &&
+        _midiRe.hasMatch(s.pitch) &&
+        s.lift != 'N' &&
+        !kept.contains(s.pitch) &&
+        _lift[s.lift] == lift(read, s.pitch[0]) &&
+        lift(read, s.pitch[0]) != lift(key, s.pitch[0]);
+    out.add(
+      !misled && !(wrong && signature != null)
+          ? s
+          : StaffSymbol(
+              signature != null ? 'keySignature_$key' : s.rhythm,
+              s.pitch,
+              misled ? const {0: '_', 1: '#', -1: 'b'}[lift(key, s.pitch[0])]! : s.lift,
+              s.position,
+              s.slur,
+              decoderSymbols: s.decoderSymbols,
+              articulation: s.articulation,
+            ),
+    );
+  }
+  return out;
+}
+
+/// The pitches a staff's reading of its whole line leaves plain in measure [measure] or a neighbour: under its signature
+/// such a note has a printed natural, or is outside the signature.
+Set<String> plainPitches(List<StaffSymbol> line, int measure) {
+  var at = 0;
+  final out = <String>{};
+  for (final s in line) {
+    if (isMeasureBarline(s.rhythm)) at++;
+    if ((at - measure).abs() <= 1 && s.rhythm.startsWith('note') && s.lift == '_') out.add(s.pitch);
+  }
+  return out;
+}
+
 /// Correct only weak sounding alterations. Carry is letter+octave within a bar; a key default
 /// requires a strict system majority. Simultaneous strong accidentals protect other octaves.
 List<StaffSymbol> consistentLifts(List<StaffSymbol> symbols, List<int?> majorityKeys) {
@@ -779,6 +832,43 @@ List<int?> systemMajorityKeys(List<ParsedStaff> staffs) {
         return null;
       }(),
   ];
+}
+
+/// Per system of a song ([systems]: its staves as read) the signature to take instead of the one read; null where the
+/// reading stands. A change of key is printed at the end of the system before, so a system whose staves disagree,
+/// between two systems in the same key, is in that key too: six flats on a dirty copy read as four, five and six (주께
+/// 영광 m051). Staves that disagree without any majority take what one of them and the next system read.
+List<int?> carriedKeys(List<List<ParsedStaff>> systems) {
+  final majority = [for (final staves in systems) systemMajorityKeys(staves)];
+  final read = [
+    for (final staves in systems)
+      {
+        for (final staff in staves)
+          if (staff.measures.isNotEmpty) staff.keyAt(0),
+      },
+  ];
+  final out = List<int?>.filled(systems.length, null);
+  bool doubtful(int s, int key) =>
+      majority[s].isNotEmpty &&
+      majority[s].first != key &&
+      read[s].length > 1 &&
+      majority[s].nonNulls.toSet().length < 2;
+  int? key;
+  for (var s = 0; s < systems.length; s++) {
+    var next = s;
+    while (key != null && next < systems.length && doubtful(next, key)) {
+      next++;
+    }
+    if (next > s && next < systems.length && majority[next].firstOrNull == key) {
+      out.fillRange(s, next, key);
+      s = next;
+    } else if (majority[s].isNotEmpty && majority[s].first == null && s + 1 < systems.length) {
+      final after = majority[s + 1].firstOrNull;
+      if (after != null && read[s].contains(after)) out[s] = after;
+    }
+    key = majority[s].nonNulls.lastOrNull ?? out[s] ?? key;
+  }
+  return out;
 }
 
 /// Legacy homr slur/chord proposals; image evidence is applied after all proposals.

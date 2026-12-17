@@ -1,6 +1,7 @@
 /// Reading one garbled measure again.
 library;
 
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../types.dart';
@@ -10,9 +11,18 @@ import 'notation.dart';
 import '../front/vocab.dart';
 import 'py_num.dart';
 
-/// The symbols of a staff read again with only measure x0..x1 and the clef/key left on it.
+/// The symbols of a staff read again with only measure x0..x1 and the clef/key left on it. [key] is the staff's key
+/// in sharps (above 0) or flats, which says how wide the clef and key are.
 abstract class MeasureRereader {
-  List<StaffSymbol> read(int page, int staffIndex, List<ScanStaff> staffs, GrayImage image, double x0, double x1);
+  List<StaffSymbol> read(
+    int page,
+    int staffIndex,
+    List<ScanStaff> staffs,
+    GrayImage image,
+    double x0,
+    double x1, {
+    int? key,
+  });
 }
 
 /// Python index semantics for the blanking below: negative counts from the end, too far raises.
@@ -61,12 +71,39 @@ class BlankingRereader implements MeasureRereader {
   BlankingRereader(this.reader);
 
   @override
-  List<StaffSymbol> read(int page, int staffIndex, List<ScanStaff> staffs, GrayImage image, double x0, double x1) =>
-      _memo['$page:$staffIndex:${x0.toInt()}:${x1.toInt()}'] ??= reader.read(
-        staffIndex,
-        staffs,
-        blankForReread(staffs[staffIndex], image, x0, x1),
-      );
+  List<StaffSymbol> read(
+    int page,
+    int staffIndex,
+    List<ScanStaff> staffs,
+    GrayImage image,
+    double x0,
+    double x1, {
+    int? key,
+  }) => _memo['$page:$staffIndex:${x0.toInt()}:${x1.toInt()}'] ??= reader.read(
+    staffIndex,
+    staffs,
+    measureAlone(staffs[staffIndex], image, x0, x1, key),
+  );
+}
+
+/// [image] with nothing of [staff] left but its clef, its key signature of [key] accidentals and [x0]–[x1].
+GrayImage measureAlone(ScanStaff staff, GrayImage image, double x0, double x1, int? key) =>
+    blankForReread(staff, image, x0, x1, head: key == null ? null : _headWidth(staff, key));
+
+/// How much of a staff its clef and a signature of [key] accidentals take. Seven staff units hold three accidentals: a
+/// wider key cut short is read as a smaller one, and a first note left standing beside the clef is read into the
+/// measure (내 주는 강한 성이요 m009 took the chord of m008).
+double _headWidth(ScanStaff staff, int key) {
+  final st = BackStaff(staff, 0), u = st.unit, marks = key.abs();
+  final least = (3.3 + marks) * u;
+  var width = math.max(7, 4 + marks) * u;
+  for (final (x, _) in staff.noteHeads) {
+    final note = x - st.minX - 0.9 * u;
+    if (note < least || note >= width) continue;
+    // An accidental may stand before the note.
+    width = math.max(least, math.min(width, note - 1.3 * u));
+  }
+  return width;
 }
 
 /// [reading] with each staff that stopped short of its system ([extendEarlyStaffs]) run on to the end, and
@@ -219,6 +256,62 @@ Uint8List cropVariant(Uint8List crop, int variant) {
     }
   }
   return out;
+}
+
+/// A staff read with more or fewer measures than its system has, read again so that each stands under its own barlines:
+/// a lost barline otherwise moves every later measure of the staff (한사람 m085). [lengths] are the ticks of the
+/// system's measures. One of the [variants] of the whole staff with the right count is taken, the one with most
+/// measures adding up; without one, every measure is read by itself ([alone]). [keys] are the system's key signatures,
+/// which a reading of one staff can lose.
+ParsedStaff realignStaff(
+  ParsedStaff staff,
+  List<int> lengths,
+  List<int?> keys,
+  Iterable<ParsedStaff> variants,
+  ParsedStaff Function(int measure) alone,
+) {
+  int? keyOf(int measure, ParsedStaff read, int at) =>
+      (measure < keys.length ? keys[measure] : null) ?? read.keyAt(at) ?? staff.key;
+  int fit(ParsedStaff s) => [
+    for (final (i, m) in s.measures.indexed)
+      if (measureTotal(m) == lengths[i]) i,
+  ].length;
+  ParsedStaff? best;
+  for (final v in variants) {
+    if (v.measures.length != lengths.length) continue;
+    if (best == null || fit(v) > fit(best)) best = v;
+    if (fit(best) == lengths.length) break;
+  }
+  if (best != null && 2 * fit(best) >= lengths.length) {
+    return ParsedStaff(
+      best.measures,
+      best.clef,
+      best.key,
+      [for (var i = 0; i < lengths.length; i++) keyOf(i, best, i)],
+      const {},
+      best.closingBarlines,
+      best.openingRepeats,
+      best.measureClefs,
+    );
+  }
+  int notes(List<Ev> m) => m.where((e) => e.pitch != null).length;
+  final reads = [for (var i = 0; i < lengths.length; i++) alone(i)];
+  return ParsedStaff(
+    [
+      for (final (i, length) in lengths.indexed)
+        reads[i].measures.fold<List<Ev>>(const [], (a, b) {
+          if (notes(a) == 0 || notes(b) == 0) return notes(b) > 0 || a.isEmpty ? b : a;
+          return (measureTotal(b) == length) && measureTotal(a) != length ? b : a;
+        }),
+    ],
+    staff.clef,
+    staff.key,
+    [for (final (i, read) in reads.indexed) keyOf(i, read, 0)],
+    const {},
+    const [],
+    const {},
+    [for (final read in reads) read.staffClef],
+  );
 }
 
 /// Constrained reading from the original crop, after teacher forcing the exact opening prefix.

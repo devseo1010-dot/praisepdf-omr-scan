@@ -119,13 +119,14 @@ double _min(double a, double b) => b < a ? b : a;
 double _max(double a, double b) => b > a ? b : a;
 
 /// True when a vertical line at the system's left edge runs through the gap from staff a down to
-/// staff b: the line every system starts with.
+/// staff b: the line every system starts with. A copier's dark edge can start the staves up to three units left of it
+/// (주님 기뻐하시리 m032).
 bool connected(BackStaff a, BackStaff b, Binary binary) {
   final u = (a.unit + b.unit) / 2;
   final y0 = a.maxY.toInt() + 1, y1 = b.minY.toInt();
   if (y1 <= y0) return true;
   final x0v = (_min(a.minX, b.minX) - 1.0 * u).toInt();
-  final cols = binary.crop(y0, y1, x0v < 0 ? 0 : x0v, (_max(a.minX, b.minX) + 1.0 * u).toInt());
+  final cols = binary.crop(y0, y1, x0v < 0 ? 0 : x0v, (_max(a.minX, b.minX) + 3.0 * u).toInt());
   if (cols.px.isEmpty) return false;
   var best = 0;
   for (var x = 0; x < cols.w; x++) {
@@ -277,6 +278,34 @@ _Brace _brace(BackStaff a, BackStaff b, Binary binary, {bool smooth = false}) {
   return found;
 }
 
+/// Whether each staff of a system stands under the choir's bracket: the bar beside the sung staves it joins is thicker
+/// than the line every system starts with. Null throughout when no two sung staves show one, as in a score that
+/// prints none.
+List<bool?> underBracket(List<BackStaff> system, Binary binary, List<bool> piano) {
+  final widths = [for (var k = 0; k + 1 < system.length; k++) _lineWidth(system[k], system[k + 1], binary)];
+  final none = List<bool?>.filled(system.length, null);
+  if (widths.length < 2) return none;
+  final thin = widths.reduce(_min);
+  final joined = {
+    for (var k = 0; k < widths.length; k++)
+      if (!piano[k] && !piano[k + 1] && widths[k] >= 0.35 && widths[k] >= 1.6 * thin) k,
+  };
+  if (joined.isEmpty || thin == 0) return none;
+  return [for (var k = 0; k < system.length; k++) piano[k] ? null : joined.contains(k) || joined.contains(k - 1)];
+}
+
+/// The width, in staff spaces, of the ink running down the gap from staff a to staff b at the system's left edge.
+double _lineWidth(BackStaff a, BackStaff b, Binary binary) {
+  final u = (a.unit + b.unit) / 2, y0 = a.maxY.toInt() + 1, y1 = b.minY.toInt();
+  if (y1 <= y0) return 0;
+  var run = 0, best = 0;
+  for (var x = (_min(a.minX, b.minX) - 2 * u).toInt(); x <= _max(a.minX, b.minX) + 3 * u; x++) {
+    run = _coverage(binary, x, y0, y1) > 0.8 ? run + 1 : 0;
+    if (run > best) best = run;
+  }
+  return best / u;
+}
+
 /// Local staff indices joined by a brace (piano).
 List<bool> pianoStaves(List<BackStaff> system, Binary binary, {bool smooth = false}) {
   final piano = List.filled(system.length, false);
@@ -293,6 +322,15 @@ class PageSystem {
   final double left;
   final List<double> bars;
   const PageSystem(this.staves, this.left, this.bars);
+}
+
+/// Where the system ends: where its longest staff does, but not more than two staff spaces past where half its staves
+/// reach, for one staff can run on into the dark edge of a scan.
+double systemEnd(List<BackStaff> staves) {
+  final ends = [for (final s in staves) s.maxX]..sort((a, b) => b.compareTo(a));
+  final half = ends[(staves.length + 1) ~/ 2 - 1];
+  final near = half + 2 * npMedian([for (final s in staves) s.unit]);
+  return ends.firstWhere((x) => x <= near);
 }
 
 /// Display geometry only: never feeds system grouping or note parsing.
@@ -353,7 +391,7 @@ List<double> displayBarlines(PageSystem system, Binary binary) {
     return best / (bottom - top) > 0.85;
   }
 
-  final right = staves.map((s) => s.maxX).reduce(_max);
+  final right = systemEnd(staves);
   final bars = <double>[];
   for (final cluster in clusters) {
     final voters = {for (final c in cluster) c.$1};
@@ -361,7 +399,11 @@ List<double> displayBarlines(PageSystem system, Binary binary) {
     final connected = cluster.any(
       (c) => (c.$1 > 0 && crossesGap(c.$1 - 1, c.$2.x)) || (c.$1 + 1 < staves.length && crossesGap(c.$1, c.$2.x)),
     );
-    if ((voters.length > staves.length / 2 || connected) && x < right - unit) bars.add(x);
+    // Half the staves are enough where the parser's stricter strokes (no head beside them) show the same barline:
+    // words printed across a piano's barline hide it there (주의 동산으로 m073).
+    final parsed =
+        voters.length >= 2 && voters.length * 2 == staves.length && system.bars.any((b) => (b - x).abs() < 0.5 * unit);
+    if ((voters.length > staves.length / 2 || connected || parsed) && x < right - unit) bars.add(x);
   }
   bars.add(right);
   return bars;
@@ -437,7 +479,7 @@ List<PageSystem> layout(List<BackStaff> input, Binary binary) {
     }
     final need = (sys.length + 1) ~/ 2 < 1 ? 1 : (sys.length + 1) ~/ 2;
     final left = sys.map((i) => sorted[i].minX).reduce(_min);
-    final right = sys.map((i) => sorted[i].maxX).reduce(_max);
+    final right = systemEnd([for (final i in sys) sorted[i]]);
     final merged = [
       for (final c in clusters)
         if (c.length >= need && npMean(c) - left > 3 * unit) npMean(c),

@@ -10,10 +10,14 @@ import 'package:omr_core/lyric_links.dart';
 import 'package:omr_core/scan_song.dart';
 
 import '../types.dart';
+import 'head_match.dart';
 import 'labels.dart';
+import 'agreeing_lifts.dart';
 import 'align_onsets.dart';
+import 'column_rhythm.dart';
 import 'lyrics.dart';
 import 'notation.dart';
+import 'one_stem.dart';
 import 'ottava.dart';
 import 'page_layout.dart';
 import 'parts.dart';
@@ -62,6 +66,10 @@ Future<BackResult> runBack({
   VariantReader? variants,
   MeasureBeam? beam,
   List<StaffSymbol> Function(int page, int staffIndex)? readClosedStaff,
+  List<StaffSymbol> Function(int page, int staffIndex, GrayImage copy)? readOtherInk,
+
+  /// The noteheads the segmentation saw on a page (nonzero pixels), when they were kept.
+  GrayImage? Function(int page)? headMask,
 
   /// Disable post-port fixes (whole-rest votes, lift consistency, per-bar keys) for raster.py parity.
   bool matchPython = false,
@@ -74,27 +82,53 @@ Future<BackResult> runBack({
   final lastMusicPage = pages.lastIndexWhere((page) => page.staffs.isNotEmpty);
   var rereads = 0, variantRepairs = 0;
   final variantCache = <String, ParsedStaff>{};
+  final layouts = [
+    for (final page in pages)
+      layout([for (var i = 0; i < page.staffs.length; i++) BackStaff(page.staffs[i], i)], Binary.of(page.image)),
+  ];
+  final keys = matchPython
+      ? const <int?>[]
+      : carriedKeys([
+          for (final (pi, page) in layouts.indexed)
+            for (final system in page) [for (final st in system.staves) tokensToMeasures(pages[pi].symbols[st.index])],
+        ]);
   for (var pi = 0; pi < pages.length; pi++) {
     final reading = pages[pi];
     if (reading.staffs.isEmpty) continue;
     final image = reading.image;
+    final seen = matchPython ? null : headMask?.call(pi);
     final (pageW, pageH) = pageSizes[pi];
     // Map the page image back to PDF points.
     final sx = pageW / image.width, sy = pageH / image.height;
     final binary = Binary.of(image);
-    final staffs = [for (var i = 0; i < reading.staffs.length; i++) BackStaff(reading.staffs[i], i)];
-    final pageSystems = layout(staffs, binary);
+    final pageSystems = layouts[pi];
     final labels = assignLabels(pageSystems, await ocr.read(pi, labelStrips(pageSystems, sx, sy)), sy);
     for (var si = 0; si < pageSystems.length; si++) {
       final PageSystem(staves: system, :left, bars: systemBars) = pageSystems[si];
       var bars = systemBars;
-      final original = [for (final st in system) reading.symbols[st.index]];
+      var original = [for (final st in system) reading.symbols[st.index]];
+      if (keys.elementAtOrNull(systems.length) case final key?) {
+        original = [for (final symbols in original) withKeyFrom(symbols, 0, key)];
+      }
       final ranges = [for (final symbols in original) measureRanges(symbols)];
       final meterChangeAt = matchPython ? const <int>{} : {for (final symbols in original) ...meterChanges(symbols)};
-      final majorityKeys = systemMajorityKeys([for (final symbols in original) tokensToMeasures(symbols)]);
-      final corrected = [
-        for (final symbols in original) matchPython ? symbols : consistentLifts(symbols, majorityKeys),
-      ];
+      var majorityKeys = systemMajorityKeys([for (final symbols in original) tokensToMeasures(symbols)]);
+      if (!matchPython && majorityKeys.isNotEmpty && majorityKeys.last == null) {
+        // Staves that read a key change differently (5 naturals and 2 sharps as 4 sharps and as 5, 내 주는 강한 성이요
+        // m090) are settled by the signature the next system opens with.
+        final next = si + 1 < pageSystems.length
+            ? [for (final st in pageSystems[si + 1].staves) reading.symbols[st.index]]
+            : const <List<StaffSymbol>>[];
+        final key = systemMajorityKeys([for (final symbols in next) tokensToMeasures(symbols)]).firstOrNull;
+        if (key != null) {
+          final from = majorityKeys.lastIndexWhere((k) => k != null) + 1;
+          original = [for (final symbols in original) withKeyFrom(symbols, from, key)];
+          majorityKeys = systemMajorityKeys([for (final symbols in original) tokensToMeasures(symbols)]);
+        }
+      }
+      final corrected = matchPython
+          ? original
+          : [for (final symbols in agreeingLifts(original)) consistentLifts(symbols, majorityKeys)];
       var parsed = [for (final symbols in corrected) tokensToMeasures(symbols)];
       final trimmed = matchPython ? null : dropCourtesyMeasure(parsed);
       if (trimmed != null) {
@@ -105,6 +139,7 @@ Future<BackResult> runBack({
       }
       final perStaff = splitMergedMeasures(parsed, bars.length, repairMergedPickup: !matchPython);
       final closedStaves = <int, ParsedStaff>{};
+      final unpitched = [for (final symbols in original) _unpitched(symbols)];
       final octaveDown = [
         for (var k = 0; k < system.length; k++)
           (perStaff[k].staffClef?.endsWith('_8vb') ?? false) ||
@@ -131,6 +166,7 @@ Future<BackResult> runBack({
         piano = [for (var k = 0; k < system.length; k++) piano[k] || small[k]];
         sung = choirPair(words) || [for (var k = 0; k < piano.length; k++) braced[k] && !piano[k]].contains(true);
       }
+      final choir = matchPython ? null : underBracket(system, binary, piano);
       final record = SystemRecord(
         [
           for (var k = 0; k < system.length; k++)
@@ -139,6 +175,7 @@ Future<BackResult> runBack({
               small[k] && labels[si][k].text.isEmpty ? const StaffLabel(instrumentLabel, null) : labels[si][k],
               piano[k],
               openingClef: !matchPython,
+              inChoir: choir?[k],
             ),
         ],
         worded: pi < navigationPages.length ? _worded(navigationPages[pi], system, sx, sy) : null,
@@ -147,6 +184,47 @@ Future<BackResult> runBack({
       systems.add(record);
       final boxes = measureBoxes(left, bars, perStaff);
       final n = boxes.length;
+      // Whether every measure read has its own box: as many barlines as measures, or the ones too many stand beside an
+      // edge (a double barline, a line before the first measure: half the systems of 넉넉히) or with no note between.
+      final edges = [left, for (final b in boxes) b.$2], near = 2.5 * npMedian([for (final s in system) s.unit]);
+      bool headsBetween(double a, double b) =>
+          system.any((s) => s.staff.noteHeads.any((h) => h.$1 > math.min(a, b) && h.$1 < math.max(a, b)));
+      final boxed =
+          n == bars.length ||
+          !matchPython &&
+              n < bars.length &&
+              bars.every((x) => edges.any((e) => (e - x).abs() <= near || !headsBetween(e, x)));
+      if (!matchPython && boxed) {
+        final agreeing = [
+          for (final s in perStaff)
+            if (s.measures.length == n) s.measures,
+        ];
+        for (var k = 0; k < perStaff.length; k++) {
+          if (perStaff[k].measures.length == n || agreeing.length < 2) continue;
+          ParsedStaff parse(List<StaffSymbol> symbols) => tokensToMeasures(consistentLifts(symbols, majorityKeys));
+          perStaff[k] = realignStaff(
+            perStaff[k],
+            [
+              for (var i = 0; i < n; i++) npMedian([for (final m in agreeing) measureTotal(m[i])]).toInt(),
+            ],
+            majorityKeys,
+            variants == null
+                ? const []
+                : Iterable.generate(
+                    VariantReader.count,
+                    (v) => variantCache['$pi:${system[k].index}:$v'] ??= parse(
+                      variants.readVariant(pi, system[k].index, reading.staffs, image, v),
+                    ),
+                  ),
+            (i) {
+              final key = i < majorityKeys.length ? majorityKeys[i] : null;
+              final (x0, x1) = boxes[i];
+              final symbols = rereader.read(pi, system[k].index, reading.staffs, image, x0, x1, key: key ?? 0);
+              return parse(key == null ? symbols : withKeyFrom(symbols, 0, key, kept: plainPitches(corrected[k], i)));
+            },
+          );
+        }
+      }
       final displayBoxes = matchPython
           ? boxes
           : measureBoxes(left, displayBarlines(pageSystems[si], binary), perStaff, measureCount: n);
@@ -162,6 +240,7 @@ Future<BackResult> runBack({
               displayBoxes.map((b) => b.$1).reduce(math.min) * sx,
               displayBoxes.map((b) => b.$2).reduce(math.max) * sx,
               [for (final symbols in original) symbols.any((s) => s.rhythm.startsWith('octaveShift'))],
+              staves: reading.staffs,
             );
       final tieMeasures = [for (var k = 0; k < system.length; k++) <TieMeasure>[]];
       for (var k = 0; k < system.length; k++) {
@@ -176,6 +255,7 @@ Future<BackResult> runBack({
         final lengths = <int>[];
         final groups = <int, List<NoteGroup>>{};
         final totals = <int, int>{};
+        final placedAnew = <int>{}; // staves whose notes are no longer what [perStaff] read
         void take(int k, List<NoteOut> ns, {bool replace = true}) {
           for (final note in ns) {
             note.staff = k;
@@ -187,10 +267,22 @@ Future<BackResult> runBack({
           final (sign, line, _) = clefAttrs(matchPython ? perStaff[k].clef : perStaff[k].clefAt(mi));
           attrs[k] = (sign, line, octaveDown[k] ? -1 : 0, (matchPython ? perStaff[k].key : perStaff[k].keyAt(mi)) ?? 0);
           if (mi < perStaff[k].measures.length) {
+            if (!matchPython && mixedChord(perStaff[k].measures[mi])) {
+              final fixed = oneLengthPerStem(
+                perStaff[k].measures[mi],
+                headColumns(system[k].staff, x0, x1, 1),
+                system[k].staff,
+                sign,
+                line,
+                image,
+                binary,
+              );
+              if (fixed != null) perStaff[k].measures[mi] = fixed;
+            }
             final (ns, t, g) = eventsToNotes(perStaff[k].measures[mi]);
             groups[k] = g;
             // A whole rest alone fills a measure of any length: it says nothing about the length and needs no repair.
-            final rest = !matchPython && _wholeMeasureRest(perStaff[k].measures[mi]);
+            final rest = !matchPython && _restsThrough(perStaff[k].measures[mi]);
             totals[k] = rest ? 0 : t;
             if (t != 0 && !rest) lengths.add(t);
             take(k, ns, replace: false);
@@ -234,84 +326,246 @@ Future<BackResult> runBack({
             take(k, ns);
           }
         }
+        List<StaffSymbol> readAlone(int k, {double? from, double? to}) {
+          final key = matchPython ? null : attrs[k]!.$4;
+          final symbols = rereader.read(pi, system[k].index, reading.staffs, image, from ?? x0, to ?? x1, key: key);
+          return key == null ? symbols : withKeyFrom(symbols, 0, key, kept: plainPitches(corrected[k], mi));
+        }
+
+        // The measure as read with its neighbour on each side, for one that comes to nothing by itself.
+        Iterable<List<Ev>> readBeside(int k) =>
+            [
+              if (mi + 1 < boxes.length) (() => readAlone(k, to: boxes[mi + 1].$2), 0),
+              if (mi > 0) (() => readAlone(k, from: boxes[mi - 1].$1), 1),
+            ].map((r) {
+              final pair = [
+                for (final m in tokensToMeasures(r.$1()).measures)
+                  if (m.isNotEmpty) m,
+              ];
+              if (pair.length == 1) pair.replaceRange(0, 1, splitInTwo(pair.single, length));
+              return pair.length == 2 && measureTotal(pair[r.$2]) == length ? pair[r.$2] : null;
+            }).nonNulls;
+        HeadMatch? headsOf(int k) {
+          if (seen == null) return null;
+          final (sign, line, _, _) = attrs[k]!;
+          final (above, below) = _reach(reading.staffs, system[k].staff);
+          return HeadMatch(seen, system[k].staff, above, below, x0, x1, sign, line, page: image);
+        }
+
+        StaffColumns columnsOf(int k) =>
+            (events: perStaff[k].measures[mi], columns: headColumns(system[k].staff, x0, x1, 1 / unit));
         for (var k = 0; k < perStaff.length; k++) {
           final measures = perStaff[k].measures;
-          if (!matchPython &&
-              readClosedStaff != null &&
-              n == bars.length &&
-              measures.length == n &&
-              ranges[k].length == n) {
-            final repair = retryStippledMeasure(measures[mi], totals[k] ?? 0, length, () {
-              final alternate = closedStaves.putIfAbsent(
-                k,
-                () => tokensToMeasures(readClosedStaff(pi, system[k].index)),
-              );
-              return alternate.measures.length == n ? alternate.measures[mi] : null;
-            });
-            if (repair != null) {
-              final (ns, _, g) = eventsToNotes(repair);
-              groups[k] = g;
-              take(k, ns);
-              continue;
-            }
-          }
-          if (beam != null &&
-              n == bars.length &&
-              mi < measures.length &&
-              mi < ranges[k].length &&
-              canBeamMeasure(measures[mi], length, rawTotals, ranges[k].length, bars.length)) {
-            final replacement = beam.decodeMeasure(
-              pi,
-              system[k].index,
-              measurePrefix(original[k], ranges[k], mi),
-              length,
-            );
-            if (replacement != null) {
-              final parsed = tokensToMeasures(replacement).measures;
-              if (parsed.length == 1 && measureTotal(parsed.single) == length) {
-                measures[mi] = parsed.single;
-                final (ns, _, g) = eventsToNotes(parsed.single);
-                groups[k] = g;
-                take(k, ns);
-              }
-            }
-          }
-          if (mi < measures.length &&
-              (totals[k] ?? 0) != 0 &&
-              eventsToNotes(measures[mi], length).$2 != length &&
-              variants != null) {
-            final pick = _vote(
-              [
+          final others = <List<(double, int, int)>>[
+            if (!matchPython && boxed)
+              for (var j = 0; j < system.length; j++)
+                if (j != k && mi < perStaff[j].measures.length && (totals[j] ?? 0) != 0)
+                  columnTicks(columnsOf(j), length) ?? const [],
+          ];
+          // A measure whose lengths do not add up is settled by the other staves' columns, unless a better reading of it
+          // turns up below that they agree with.
+          final placed =
+              !matchPython &&
+                  boxed &&
+                  mi < measures.length &&
+                  (totals[k] ?? 0) != 0 &&
+                  measureTotal(measures[mi]) != length
+              ? rhythmFromColumns(
+                  columnsOf(k),
+                  length,
+                  others,
+                  hollow: (c, note) {
+                    final (sign, line, _, _) = attrs[k]!;
+                    final x = headColumns(system[k].staff, x0, x1, 1)[c];
+                    // A half read as such is shortened only under a head without a light spot.
+                    final read = note.duration >= 960;
+                    final ink = headInk(image, system[k].staff, sign, line, x, note.writtenStep, closed: !read) ?? 0;
+                    return ink < (read ? 0.95 : 0.8);
+                  },
+                )
+              : null;
+          repairs:
+          {
+            // The measure in the staff's other readings: alone, then each variant it adds up in.
+            Iterable<List<Ev>> otherReadings() => [
+              () => _reread(readAlone(k), length),
+              if (variants != null && measures.length == n && ranges[k].length == n)
                 for (var v = 0; v < VariantReader.count; v++)
                   () {
                     final alt = (variantCache['$pi:${system[k].index}:$v'] ??= tokensToMeasures(
                       variants.readVariant(pi, system[k].index, reading.staffs, image, v),
                     )).measures;
-                    return alt.length == measures.length ? alt[mi] : null;
-                  }(),
-              ],
-              length,
-              measures[mi],
-            );
-            if (pick != null) {
-              measures[mi] = pick;
-              final (ns, _, g) = eventsToNotes(pick);
-              groups[k] = g;
-              take(k, ns);
-              variantRepairs++;
+                    return alt.length == n && measureTotal(alt[mi]) == length ? alt[mi] : null;
+                  },
+            ].map((read) => read()).nonNulls;
+            // Nothing read: the staff is silent whatever the rests add up to (주의 손에 m041), unless noteheads were seen
+            // there. Then a long or blurred staff blanked the measure out, and it is read alone.
+            if (!matchPython && mi < measures.length && measures[mi].every((e) => e.pitch == null)) {
+              final columns = headColumns(system[k].staff, x0, x1, 1).length;
+              final events = !boxed || columns == 0
+                  ? null
+                  : otherReadings()
+                        .take(mi < ranges[k].length && unpitched[k].contains(mi) ? 1 + VariantReader.count : 1)
+                        .followedBy(readBeside(k))
+                        .where(
+                          (e) =>
+                              _notes(e) > 0 &&
+                              (_onsets(e) - columns).abs() <= (columns == 1 ? 0 : math.max(1, 0.3 * columns)),
+                        )
+                        .firstOrNull;
+              if (events != null) {
+                measures[mi] = events;
+                final (ns, _, g) = eventsToNotes(events);
+                groups[k] = g;
+                take(k, ns);
+                rereads++;
+              }
+              break repairs;
+            }
+            // A note read without its pitch is dropped: look for it in another reading (나는 크리스챤 m029).
+            if (!matchPython && boxed && measures.length == n && ranges[k].length == n && unpitched[k].contains(mi)) {
+              // The head it belongs to was seen too: a copy can put a note where there is none (넉넉히 m101).
+              final match = headsOf(k), least = match?.fit(measures[mi], length) ?? 0;
+              final more = otherReadings()
+                  .where((e) => _onsets(e) >= _onsets(measures[mi]) && _notes(e) > _notes(measures[mi]))
+                  .where((e) => match == null || (match.fit(e, length) ?? 0) > least)
+                  .firstOrNull;
+              if (more != null) {
+                measures[mi] = more;
+                final (ns, _, g) = eventsToNotes(more);
+                groups[k] = g;
+                take(k, ns);
+                rereads++;
+                break repairs;
+              }
+            }
+            if (!matchPython && readClosedStaff != null && boxed && measures.length == n && ranges[k].length == n) {
+              final repair = retryStippledMeasure(measures[mi], totals[k] ?? 0, length, () {
+                final alternate = closedStaves.putIfAbsent(
+                  k,
+                  () => tokensToMeasures(readClosedStaff(pi, system[k].index)),
+                );
+                return alternate.measures.length == n ? alternate.measures[mi] : null;
+              });
+              if (repair != null) {
+                final (ns, _, g) = eventsToNotes(repair);
+                groups[k] = g;
+                take(k, ns);
+                placedAnew.add(k);
+                break repairs;
+              }
+            }
+            if (beam != null &&
+                boxed &&
+                mi < measures.length &&
+                mi < ranges[k].length &&
+                canBeamMeasure(measures[mi], length, rawTotals, ranges[k].length, n)) {
+              final replacement = beam.decodeMeasure(
+                pi,
+                system[k].index,
+                measurePrefix(original[k], ranges[k], mi),
+                length,
+              );
+              if (replacement != null) {
+                final parsed = tokensToMeasures(replacement).measures;
+                if (parsed.length == 1 && measureTotal(parsed.single) == length) {
+                  measures[mi] = parsed.single;
+                  final (ns, _, g) = eventsToNotes(parsed.single);
+                  groups[k] = g;
+                  take(k, ns);
+                }
+              }
+            }
+            if (mi < measures.length &&
+                (totals[k] ?? 0) != 0 &&
+                eventsToNotes(measures[mi], length).$2 != length &&
+                variants != null) {
+              final pick = _vote(
+                [
+                  for (var v = 0; v < VariantReader.count; v++)
+                    () {
+                      final alt = (variantCache['$pi:${system[k].index}:$v'] ??= tokensToMeasures(
+                        variants.readVariant(pi, system[k].index, reading.staffs, image, v),
+                      )).measures;
+                      return alt.length == measures.length ? alt[mi] : null;
+                    }(),
+                ],
+                length,
+                measures[mi],
+              );
+              if (pick != null) {
+                measures[mi] = pick;
+                final (ns, _, g) = eventsToNotes(pick);
+                groups[k] = g;
+                take(k, ns);
+                variantRepairs++;
+              }
+            }
+            if (mi < measures.length && (totals[k] ?? 0) != 0 && eventsToNotes(measures[mi], length).$2 != length) {
+              final events = _reread(readAlone(k), length);
+              // A blanked measure can come back as one long note that fills the bar: keep a re-read
+              // only if it has about as many onsets, and notes in them, as the first reading.
+              if (events != null &&
+                  _onsets(events) >= 0.7 * _onsets(measures[mi]) &&
+                  _notes(events) >= 0.7 * _notes(measures[mi])) {
+                measures[mi] = events;
+                final (ns, _, g) = eventsToNotes(events);
+                groups[k] = g;
+                take(k, ns);
+                rereads++;
+              }
             }
           }
-          if (mi < measures.length && (totals[k] ?? 0) != 0 && eventsToNotes(measures[mi], length).$2 != length) {
-            final events = _reread(rereader.read(pi, system[k].index, reading.staffs, image, x0, x1), length);
-            // A blanked measure can come back as one long note that fills the bar: keep a re-read
-            // only if it has about as many onsets as the first reading.
-            if (events != null && _onsets(events) >= 0.7 * _onsets(measures[mi])) {
-              measures[mi] = events;
-              final (ns, _, g) = eventsToNotes(events);
-              groups[k] = g;
-              take(k, ns);
-              rereads++;
-            }
+          if (placed != null && !agreesWithColumns(columnsOf(k), length, others)) {
+            groups[k] = placed.$2;
+            take(k, placed.$1);
+            placedAnew.add(k);
+          }
+        }
+        if (seen != null && boxed) {
+          for (var k = 0; k < perStaff.length; k++) {
+            final measures = perStaff[k].measures;
+            if (mi >= measures.length || (totals[k] ?? 0) == 0 || placedAnew.contains(k)) continue;
+            if (measures.length == n && perStaff[k].clefAt(mi) != perStaff[k].clefAt(math.min(mi + 1, n - 1))) continue;
+            final match = headsOf(k)!;
+            final readings = [for (final s in perStaff) mi < s.measures.length ? s.measures[mi] : null];
+            final columns = [for (final s in system) headColumns(s.staff, x0, x1, 1 / unit)];
+            int cost(List<Ev> events) => outOfLine(k, events, length, readings, columns);
+            final least = cost(measures[mi]);
+            // Copies of this measure alone, each read in a moment, where a copy of the whole staff takes seconds.
+            final key = attrs[k]!.$4;
+            late final copy = measureAlone(reading.staffs[system[k].index], image, x0, x1, key);
+            final pick =
+                readingOnHeads(
+                  match,
+                  measures[mi],
+                  length,
+                  [
+                    () => readAlone(k),
+                    if (readOtherInk != null) () => readOtherInk(pi, system[k].index, copy),
+                    if (variants != null)
+                      for (var v = 0; v < VariantReader.count; v++)
+                        () => variants.readVariant(pi, system[k].index, reading.staffs, copy, v),
+                  ].map(
+                    (read) => tokensToMeasures(withKeyFrom(read(), 0, key, kept: plainPitches(corrected[k], mi)))
+                        .measures
+                        .fold<List<Ev>>(const [], (most, m) => most.isEmpty || _notes(m) > _notes(most) ? m : most),
+                  ),
+                  accept: (o) => cost(o) <= least,
+                ) ??
+                withHeadsSeen(
+                  match,
+                  measures[mi],
+                  length,
+                  key,
+                  unpitched: measures.length == n && unpitched[k].contains(mi),
+                );
+            if (pick == null) continue;
+            measures[mi] = pick;
+            final (ns, _, g) = eventsToNotes(pick, length);
+            groups[k] = g;
+            take(k, ns);
+            variantRepairs++;
           }
         }
         for (final note in notes) {
@@ -391,7 +645,7 @@ Future<BackResult> runBack({
   }
   final tieChecks = <Map<String, dynamic>>[];
   final decisions = <NoteOut, bool>{};
-  final empty = <NoteOut>{};
+  final empty = <NoteOut>{}, drawn = <NoteOut>{};
   for (var pi = 0; pi < pages.length; pi++) {
     final clock = Stopwatch()..start();
     final unmapped = <Map<String, dynamic>>[];
@@ -400,6 +654,7 @@ Future<BackResult> runBack({
       final check = checkStaffTies(binary, staff, measures);
       decisions.addAll(check.decisions);
       empty.addAll(check.empty);
+      drawn.addAll(check.drawn);
       for (final entry in check.unmapped.entries) {
         unmapped.add({'system': system, 'staff': index, 'measure': entry.key, 'reason': entry.value});
       }
@@ -411,7 +666,10 @@ Future<BackResult> runBack({
   // Off until it changes no measure the judges found right (c8: 3 fixed, 4 right ones changed).
   if (const bool.fromEnvironment('IMAGE_TIES')) decisions.forEach((note, tie) => note.tie = tie);
   // Slurs of a chord read as ties: dropped on their own (2026-11-27: 15 wrong ties in s11 s12 s25, no right one).
-  if (!matchPython) for (final note in empty) note.tie = false;
+  if (!matchPython) {
+    for (final note in empty) note.tie = false;
+    for (final note in drawn) note.tie = true;
+  }
   if (!matchPython) tiedPitchesAcrossBarlines(written);
   final writtenJson = [for (final m in written) m.toJson()];
   final partsJson = [
@@ -693,6 +951,28 @@ List<int> _lengthCandidates(List<int> lengths) {
 
 bool _wholeMeasureRest(List<Ev> events) => events.length == 1 && events.first.pitch == null && events.first.dur == 1920;
 
+/// A lone rest as long as half a whole note or more: the rest of a silent measure, whatever length the reader gave it
+/// (만백성 m080: two resting staves read as dotted-half rests beside ten eighths of 5/4).
+bool _restsThrough(List<Ev> events) => events.length == 1 && events.first.pitch == null && events.first.dur >= 960;
+
+/// The measures of a staff with a note whose pitch the reader left blank.
+Set<int> _unpitched(List<StaffSymbol> symbols) => {
+  for (final (i, (start, end)) in measureRanges(symbols).indexed)
+    if (symbols.sublist(start, end).any((s) => s.rhythm.startsWith('note') && s.pitch == '_')) i,
+};
+
+int _notes(List<Ev> events) => events.where((e) => e.pitch != null).length;
+
+/// Two measures of [length] read without the barline between them, or [events] as they are when they do not part there.
+List<List<Ev>> splitInTwo(List<Ev> events, int length) {
+  for (var i = 1; i < events.length; i++) {
+    if (events[i].isChord || events[i - 1].isChord) continue;
+    final first = events.sublist(0, i), second = events.sublist(i);
+    if (measureTotal(first) == length && measureTotal(second) == length) return [first, second];
+  }
+  return [events];
+}
+
 int _onsets(List<Ev> events) => {for (final n in eventsToNotes(events).$1) n.start}.length;
 
 /// Returns the events when the new reading fills the measure exactly, else null.
@@ -942,4 +1222,16 @@ void tiedPitchesAcrossBarlines(List<MeasureRecord> written) {
       }
     }
   }
+}
+
+/// The rows between [staff] and its neighbours on the page, whose heads are its own.
+(double, double) _reach(List<ScanStaff> staffs, ScanStaff staff) {
+  final most = 7 * staff.averageUnitSize;
+  var above = staff.minY - most, below = staff.maxY + most;
+  for (final other in staffs) {
+    if (identical(other, staff) || other.maxX < staff.minX || other.minX > staff.maxX) continue;
+    if (other.maxY < staff.minY) above = math.max(above, (other.maxY + staff.minY) / 2);
+    if (other.minY > staff.maxY) below = math.min(below, (other.minY + staff.maxY) / 2);
+  }
+  return (above, below);
 }

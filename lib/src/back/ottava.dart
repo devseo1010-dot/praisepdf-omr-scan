@@ -7,6 +7,7 @@ import 'dart:math' as math;
 import '../types.dart';
 import 'lyrics.dart' show headColumns;
 import 'notation.dart';
+import 'ottava_line.dart';
 import 'page_layout.dart';
 import 'py_num.dart';
 
@@ -25,7 +26,8 @@ final _loco = RegExp(r'^\(?loco\)?\.?$', caseSensitive: false);
 
 /// The 8va/8vb spans the OCR texts of [page] mark on [system] (points; [sysX0]..[sysX1] is its measure
 /// extent). [skip] staves already carry homr's own octaveShift tokens. 8va binds to the nearest staff below
-/// its text, 8vb to the nearest above, within 7 staff spaces. The span runs from the text along its dashed
+/// its text, 8vb to the nearest above, within 7 staff spaces. A line OCR gave no text for is found by its print
+/// ([drawnOttavas]) among the page's [staves]. The span runs from the text along its dashed
 /// line ([_traceDashes]) and stops at "loco"; a courtesy "(8va)" over the clef starts at the system start.
 List<OttavaSpan> ottavaSpans(
   Map<String, dynamic> page,
@@ -35,8 +37,9 @@ List<OttavaSpan> ottavaSpans(
   double sy,
   double sysX0,
   double sysX1,
-  List<bool> skip,
-) {
+  List<bool> skip, {
+  List<ScanStaff> staves = const [],
+}) {
   final texts = <(String, List<double>)>[
     for (final key in const ['texts', 'rawTexts'])
       for (final t in ((page[key] as List?) ?? const []).whereType<Map>())
@@ -48,6 +51,14 @@ List<OttavaSpan> ottavaSpans(
   ];
   final spans = [for (final st in system) (st.minY * sy, st.maxY * sy)];
   final out = <OttavaSpan>[];
+  void add(int k, {required bool above, required double left, required double right}) {
+    final sp = (spans[k].$2 - spans[k].$1) / 4;
+    final heads = [for (final h in system[k].staff.noteHeads) h.$1 * sx]..sort();
+    final firstHead = heads.where((h) => h >= sysX0).firstOrNull;
+    final x0 = firstHead != null && left < firstHead - 0.5 * sp ? sysX0 : left - 0.5 * sp;
+    out.add(OttavaSpan(k, above ? 12 : -12, x0, right, sp));
+  }
+
   for (final (text, b) in texts) {
     final match = _token.firstMatch(text);
     if (match == null || b[0] < sysX0 - 20 || b[0] > sysX1) continue;
@@ -83,10 +94,18 @@ List<OttavaSpan> ottavaSpans(
     for (final lb in locos) {
       if (lb[0] > b[2] && (lb[1] - b[1]).abs() < 6 * sp) x1 = math.min(x1, lb[0]);
     }
-    final heads = [for (final h in system[k].staff.noteHeads) h.$1 * sx]..sort();
-    final firstHead = heads.where((h) => h >= sysX0).firstOrNull;
-    final x0 = firstHead != null && b[0] < firstHead - 0.5 * sp ? sysX0 : b[0] - 0.5 * sp;
-    out.add(OttavaSpan(k, above ? 12 : -12, x0, x1, sp));
+    add(k, above: above, left: b[0], right: x1);
+  }
+  if (staves.isNotEmpty) {
+    for (final (k, st) in system.indexed) {
+      if (skip[k]) continue;
+      for (final above in const [true, false]) {
+        for (final (left, _, right) in drawnOttavas(image, st, staves, above: above)) {
+          if (out.any((s) => s.staff == k && s.x0 <= right * sx && s.x1 >= left * sx)) continue;
+          add(k, above: above, left: left * sx, right: right * sx);
+        }
+      }
+    }
   }
   return out;
 }
