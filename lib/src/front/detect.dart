@@ -740,8 +740,51 @@ List<ScanStaff> detectStaffs(Symbols sym, GrayImage staffMask, GrayImage notehea
   final raw = removeDuplicates(findRawStaffs(anchors, fragments), mergeParts: page != null);
   var staffs = filterAndSort([for (final r in raw) resampleStaff(r)], staffMask.height, staffMask.width);
   if (staffs.isEmpty) throw const PageFailed('no staffs');
-  if (page != null) staffs = recoverStaffs(staffs, bars, page);
+  if (page != null) staffs = recoverStaffs(withoutNeighbourPage(staffs, page), bars, page);
   return addNotes(staffs, heads, noteheadMask);
+}
+
+/// [staffs] without the ends of a neighbouring page's staffs that a copy of a book caught at its edge (주님 기뻐하시리
+/// p1, p5): pieces narrower than a clef, a key and a note. One by itself would join the systems beside it into one; one
+/// joined to the end of a staff over blank paper is cut off it.
+List<ScanStaff> withoutNeighbourPage(List<ScanStaff> staffs, GrayImage page) {
+  // Paper without a staff line or anything else on it between two points of a staff.
+  bool blank(StaffPoint a, StaffPoint b, double unit) {
+    final top = math.max(0, math.max(a.y.first, b.y.first).round());
+    final bottom = math.min(page.height - 1, math.min(a.y.last, b.y.last).round());
+    var run = 0;
+    for (var x = a.x.round(); x <= b.x && x < page.width; x++) {
+      run++;
+      for (var y = top; y <= bottom; y++) {
+        if (page.pixels[y * page.width + x] < 200) {
+          run = 0;
+          break;
+        }
+      }
+      if (run >= 1.5 * unit) return true;
+    }
+    return false;
+  }
+
+  ScanStaff ended(ScanStaff s) {
+    final unit = staffUnit(s), grid = s.grid;
+    var from = 0, to = grid.length;
+    for (var i = 1; i < grid.length; i++) {
+      if (grid[i].x - grid[i - 1].x < 2 * unit) continue;
+      final first = grid[i - 1].x - grid.first.x <= 8 * unit, last = grid.last.x - grid[i].x <= 8 * unit;
+      if (first == last || !blank(grid[i - 1], grid[i], unit)) continue;
+      if (first) from = i;
+      if (last) to = math.min(to, i);
+    }
+    return from == 0 && to == grid.length ? s : ScanStaff(grid.sublist(from, to), noteHeads: s.noteHeads);
+  }
+
+  double width(ScanStaff s) => s.maxX - s.minX;
+  final widest = staffs.map(width).reduce(math.max);
+  return [
+    for (final s in staffs)
+      if (width(s) >= 8 * staffUnit(s) || width(s) > 0.2 * widest) ended(s),
+  ];
 }
 
 /// Staffs the line mask lost. Segmentation can merge two staff lines into one thick band; then no
@@ -767,12 +810,10 @@ List<ScanStaff> recoverStaffs(List<ScanStaff> staffs, List<Box> bars, GrayImage 
   final x0 = npMedian([for (final s in staffs) s.minX]), x1 = npMedian([for (final s in staffs) s.maxX]);
   final third = (x1 - x0) / 3;
   final found = <ScanStaff>[];
-  for (final g in groups) {
-    if (g.length < 2) continue;
-    final cy = npMedian([for (final b in g) b.cy]);
+  bool take(double cy) {
     final left = _fiveLines(page, x0, x0 + third, cy, unit);
     final right = _fiveLines(page, x1 - third, x1, cy, unit);
-    if (left == null || right == null) continue;
+    if (left == null || right == null) return false;
     final lx = x0 + third / 2, rx = x1 - third / 2;
     final angle = math.atan2(npMean(right) - npMean(left), rx - lx) * 180 / math.pi;
     final grid = <StaffPoint>[];
@@ -781,11 +822,76 @@ List<ScanStaff> recoverStaffs(List<ScanStaff> staffs, List<Box> bars, GrayImage 
       grid.add(StaffPoint(x, [for (var i = 0; i < 5; i++) left[i] + (right[i] - left[i]) * t], angle));
     }
     final staff = ScanStaff(grid);
-    if (staff.minY < 0 || staff.maxY >= page.height || inStaff(staff.minY) || inStaff(staff.maxY)) continue;
+    if (staff.minY < 0 || staff.maxY >= page.height || inStaff(staff.minY) || inStaff(staff.maxY)) return false;
+    if (found.any((f) => staff.minY < f.maxY + unit && staff.maxY > f.minY - unit)) return false;
     found.add(staff);
+    return true;
   }
+
+  for (final g in groups) {
+    if (g.length >= 2) take(npMedian([for (final b in g) b.cy]));
+  }
+  // Five long lines are a staff even where no barline was seen (쉼 p2, the piano's left hand of the last system).
+  for (var cy = 3 * unit; cy < page.height - 3 * unit; cy += unit) {
+    if (!inStaff(cy - 2 * unit) && !inStaff(cy + 2 * unit)) take(cy);
+  }
+  found.addAll(_fadedStaffs(pySorted([...staffs, ...found], (ScanStaff s) => s.minY), unit, page));
   if (found.isEmpty) return staffs;
   return pySorted([...staffs, ...found], (ScanStaff s) => s.minY);
+}
+
+/// Staffs between [staffs] whose thin grey lines the line mask lost: of the usual size (한사람 p7, the men's staff), or
+/// in small print where the page shows another one of that size (기쁘다 p11, p13, a duet's Primo). The lines follow the
+/// tilt and bend of the staff below (above, for the last), so five even rows along it, dark across most of the left and
+/// of the right half, are one.
+List<ScanStaff> _fadedStaffs(List<ScanStaff> staffs, double unit, GrayImage page) {
+  final sizes = [
+    for (final s in staffs)
+      if (staffUnit(s) < 0.85 * unit) staffUnit(s),
+  ];
+  final found = <ScanStaff>[];
+  for (var i = 0; i <= staffs.length; i++) {
+    final guide = staffs[i < staffs.length ? i : i - 1].grid;
+    final middle = npMean([for (final p in guide) p.y[2]]);
+    final top = i == 0 ? 2 * unit : staffs[i - 1].maxY + unit;
+    final bottom = i == staffs.length ? page.height - 2 * unit : staffs[i].minY - unit;
+    if (bottom - top < 5 * unit) continue;
+    final half = guide.length ~/ 2;
+    bool dark(int y, List<StaffPoint> part) {
+      var n = 0, on = 0;
+      for (final p in part) {
+        final row = (y + p.y[2] - middle).round();
+        for (var x = p.x.toInt(); x < p.x + 10; x++) {
+          if (row < 0 || row >= page.height || x < 0 || x >= page.width) continue;
+          n++;
+          if (page.pixels[row * page.width + x] < 190) on++;
+        }
+      }
+      return n > 0 && on >= 0.6 * n;
+    }
+
+    final centers = <double>[];
+    int? start;
+    for (var y = top.ceil(); y <= bottom; y++) {
+      final line = y < bottom && dark(y, guide.sublist(0, half)) && dark(y, guide.sublist(half));
+      if (line) {
+        start ??= y;
+      } else if (start != null) {
+        centers.add((start + y - 1) / 2);
+        start = null;
+      }
+    }
+    if (centers.length != 5) continue;
+    bool even(double u) =>
+        [for (var k = 1; k < 5; k++) centers[k] - centers[k - 1]].every((d) => (d - u).abs() <= 0.2 * u);
+    if (!even(unit) && (sizes.isEmpty || !even(npMedian(sizes)))) continue;
+    found.add(
+      ScanStaff([
+        for (final p in guide) StaffPoint(p.x, [for (final c in centers) c + p.y[2] - middle], p.angle),
+      ]),
+    );
+  }
+  return found;
 }
 
 /// Staffs whose line chain broke before the end of the system. A fragment that a beam touches can tilt,

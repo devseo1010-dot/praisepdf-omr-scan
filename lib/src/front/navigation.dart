@@ -9,6 +9,7 @@ import 'package:omr_native/omr_native.dart';
 import 'package:omr_core/omr_core.dart';
 import '../back/cv_lite.dart' show connectedComponents;
 import '../back/labels.dart';
+import '../back/lyrics.dart' show lyricUnits;
 import '../back/page_layout.dart';
 import '../pdf_pages.dart';
 import '../types.dart';
@@ -30,6 +31,12 @@ abstract class PageTextOcr {
     int margin = 0,
     InkMask? erase,
   }) async => const [];
+
+  /// A lyric band read at [lyricCrop]'s resolution for words in Latin letters.
+  Future<List<LabelBox>> latinCrop(int page, (double, double, double, double) box, {InkMask? erase}) async => const [];
+
+  /// The words of [row] read with their wide gaps closed (see [closeWordGaps]); nothing when it has none.
+  Future<List<LabelBox>> lyricWords(int page, LyricRow row, {InkMask? erase}) async => const [];
 }
 
 /// [marks] (1 on a music mark, in [binary]'s pixels; none when null) with the accents (> and <) between each
@@ -239,6 +246,89 @@ String? inkColor(Uint8List rgb, int width, int height, List<(double, double)> bo
   return (counts['k'] ?? 0) >= 0.6 * ink ? 'k' : null;
 }
 
+/// The place of each character of [text], read where the syllables [printed] stand: one syllable a letter, and what is
+/// written against a letter with it. Null when the letters are not as many as the syllables.
+List<(double, double)>? lettersInPlace(String text, List<(double, double)> printed) {
+  if (printed.isEmpty || text.runes.where((r) => !_besideLetters.contains(r)).length != printed.length) return null;
+  var next = 0;
+  return [
+    for (final r in text.runes)
+      if (_besideLetters.contains(r)) printed[math.max(0, next - 1)] else printed[next++],
+  ];
+}
+
+/// What is written against a letter, not on a place of its own.
+final _besideLetters = " .,'’\"“”!?;:·-_".runes.toSet();
+
+/// [row], an image of one row of words [size] pixels high with a quarter of that as margin above and below, with its
+/// syllables set as close as in running text and its extender lines left out. Lyrics are spaced by their notes, and OCR
+/// misreads a syllable standing alone (가 족 이 as 기 조 이) that it reads well inside a word. With it comes where in
+/// [row] the syllables between two x of the new image are printed: OCR's own letter boxes drift by up to a syllable.
+/// Null when no gap is wide.
+(RgbPage, List<(double, double)> Function(double, double))? closeWordGaps(RgbPage row, double size) {
+  final w = row.width, h = row.height;
+  // Ink spans (left, right) whose ink is tall enough for a syllable, split at gaps wider than a third of one.
+  final spans = <(int, int)>[];
+  int? start;
+  var end = 0, top = h, bottom = 0;
+  void close() {
+    if (start != null && bottom - top >= 0.3 * size) spans.add((start!, end + 1));
+    start = null;
+    top = h;
+    bottom = 0;
+  }
+
+  for (var x = 0; x < w; x++) {
+    var first = -1, last = -1;
+    for (var y = 0; y < h; y++) {
+      final o = (y * w + x) * 3;
+      if (row.rgb[o] + row.rgb[o + 1] + row.rgb[o + 2] < 3 * 128) {
+        if (first < 0) first = y;
+        last = y;
+      }
+    }
+    if (first < 0) continue;
+    if (start != null && x - end > size / 3) close();
+    start ??= x;
+    end = x;
+    top = math.min(top, first);
+    bottom = math.max(bottom, last + 1);
+  }
+  close();
+  if (spans.length < 2) return null;
+  final gap = (0.25 * size).round(), pad = (0.5 * size).round();
+  var wide = false;
+  for (var i = 1; i < spans.length; i++) {
+    if (spans[i].$1 - spans[i - 1].$2 > size) wide = true;
+  }
+  if (!wide) return null;
+  final starts = <int>[];
+  var x = pad;
+  for (final s in spans) {
+    starts.add(x);
+    x += s.$2 - s.$1 + gap;
+  }
+  final width = x - gap + pad;
+  final rgb = Uint8List(width * h * 3)..fillRange(0, width * h * 3, 255);
+  for (var i = 0; i < spans.length; i++) {
+    final n = (spans[i].$2 - spans[i].$1) * 3;
+    for (var y = 0; y < h; y++) {
+      final to = (y * width + starts[i]) * 3;
+      rgb.setRange(to, to + n, row.rgb, (y * w + spans[i].$1) * 3);
+    }
+  }
+  return (
+    RgbPage(rgb, width, h),
+    (left, right) => [
+      for (final (i, (a, b)) in spans.indexed)
+        if (starts[i] + (b - a) / 2 case final middle when middle >= left && middle <= right)
+          // Syllables that touch share one span evenly.
+          for (var k = 0, n = math.max(1, ((b - a) / size).round()); k < n; k++)
+            (a + (b - a) * k / n, a + (b - a) * (k + 1) / n),
+    ],
+  );
+}
+
 const _eraseDump = String.fromEnvironment('LYRIC_CROP_DUMP');
 
 /// Render once at 200 dpi, including annotations, and reuse it for 3x OCR crops.
@@ -256,7 +346,7 @@ class VisionTexts extends PageTextOcr {
     this.pdf, {
     this.recognize = _visionTextBoxes,
     this.recognizeLyrics = _visionLyricBoxes,
-    this.contextDirectory = '../bench/runs/nav_check/coda_context',
+    this.contextDirectory,
   });
   RgbPage _image(int page) {
     if (_page != page) {
@@ -288,9 +378,17 @@ class VisionTexts extends PageTextOcr {
   Future<List<LabelBox>> crop(int page, (double, double, double, double) box) => _crop(page, box, 3);
 
   @override
-  Future<List<LabelBox>> lyricCrop(
+  Future<List<LabelBox>> lyricCrop(int page, (double, double, double, double) box, {int margin = 0, InkMask? erase}) =>
+      _sharpCrop(page, box, recognizeLyrics, margin: margin, erase: erase);
+
+  @override
+  Future<List<LabelBox>> latinCrop(int page, (double, double, double, double) box, {InkMask? erase}) =>
+      _sharpCrop(page, box, recognize, erase: erase);
+
+  Future<List<LabelBox>> _sharpCrop(
     int page,
-    (double, double, double, double) box, {
+    (double, double, double, double) box,
+    List<LabelBox> Function(Uint8List, int, int) recognize, {
     int margin = 0,
     InkMask? erase,
   }) async {
@@ -324,7 +422,7 @@ class VisionTexts extends PageTextOcr {
     }
     final x0 = (box.$1 * scale).floor() - margin, y0 = (box.$2 * scale).floor() - margin;
     return [
-      for (final b in recognizeLyrics(img.rgb, img.width, img.height))
+      for (final b in recognize(img.rgb, img.width, img.height))
         LabelBox(
           b.text,
           b.score,
@@ -334,6 +432,41 @@ class VisionTexts extends PageTextOcr {
           ink: inkColor(img.rgb, img.width, img.height, b.box),
         ),
     ];
+  }
+
+  @override
+  Future<List<LabelBox>> lyricWords(int page, LyricRow row, {InkMask? erase}) async {
+    const scale = 400 / 72;
+    final h = row.bottom - row.top;
+    final box = (row.left, row.top - 0.25 * h, row.right, row.bottom + 0.25 * h);
+    final img = pdf.renderRegion(page, scale, box, annotations: true);
+    if (img.width == 0 || img.height == 0) return const [];
+    erase?.paint(img.rgb, img.width, img.height, (box.$1 * scale).floor(), (box.$2 * scale).floor(), scale);
+    final closed = closeWordGaps(img, h * scale);
+    if (closed == null) return const [];
+    final (near, from) = closed;
+    final x0 = (box.$1 * scale).floor(), y0 = (box.$2 * scale).floor();
+    final out = <LabelBox>[];
+    for (final b in recognizeLyrics(near.rgb, near.width, near.height)) {
+      final printed = from(b.box.map((p) => p.$1).reduce(math.min), b.box.map((p) => p.$1).reduce(math.max));
+      final spans = lettersInPlace(b.text, printed);
+      if (spans == null) continue;
+      final left = (x0 + spans.map((c) => c.$1).reduce(math.min)) / scale;
+      final right = (x0 + spans.map((c) => c.$2).reduce(math.max)) / scale;
+      final top = (y0 + b.box.map((p) => p.$2).reduce(math.min)) / scale;
+      final bottom = (y0 + b.box.map((p) => p.$2).reduce(math.max)) / scale;
+      out.add(
+        LabelBox(
+          b.text,
+          b.score,
+          [(left, top), (right, top), (right, bottom), (left, bottom)],
+          chars: [for (final c in spans) ((x0 + c.$1) / scale, (x0 + c.$2) / scale)],
+          alts: b.alts,
+          ink: inkColor(near.rgb, near.width, near.height, b.box),
+        ),
+      );
+    }
+    return out;
   }
 
   @override
@@ -797,6 +930,32 @@ Future<PageNavigation> detectPageNavigation({
       }
     }
   }
+  // English words come only from the page's own 200 dpi reading, which takes small print for other letters (curse as
+  // CLITSe in the two verses under 기쁘다 구주 오셨네): a band that holds some is read sharp as well.
+  // Kept apart until the Korean is read, so that its rows are cut as without them.
+  final latinTexts = <Map<String, dynamic>>[];
+  for (final (j, band) in lyricBands.indexed) {
+    final (k, i) = bandStaves[j];
+    if (piano[k][i] || band.$3 <= band.$1 || band.$4 <= band.$2) continue;
+    var words = 0;
+    for (final b in boxes) {
+      final (l, t, r, bt) = _bounds(b);
+      if ((t + bt) / 2 <= band.$2 || (t + bt) / 2 >= band.$4 || r <= band.$1 || l >= band.$3) continue;
+      final runes = b.text.runes.toList();
+      words += lyricUnits(runes).where((u) => u.$2 > u.$1).length;
+    }
+    if (words < 3) continue;
+    final top = math.max(0.0, band.$2 - 0.15 * (band.$4 - band.$2));
+    for (final marks in [null, erase]) {
+      clock.reset();
+      final found = await ocr.latinCrop(page, (band.$1, top, band.$3, band.$4), erase: marks);
+      bandOcrMs += clock.elapsedMilliseconds;
+      latinTexts.addAll([
+        for (final b in found)
+          if (!hangul(b.text)) _textJson(b),
+      ]);
+    }
+  }
   // A band read whole takes in the marks above and below the words (accents > over and under 는
   // read as 1극 V): each word row is read again cut close to its own height and without the music
   // marks, as one more reading.
@@ -811,8 +970,11 @@ Future<PageNavigation> detectPageNavigation({
       row.bottom + 0.25 * h,
     ), erase: erase);
     bandOcrMs += clock.elapsedMilliseconds;
+    clock.reset();
+    final words = await ocr.lyricWords(page, row, erase: erase);
+    bandOcrMs += clock.elapsedMilliseconds;
     rowTexts.addAll([
-      for (final b in found)
+      for (final b in [...found, ...words])
         if (hangul(b.text)) _textJson(b),
     ]);
   }
@@ -858,6 +1020,7 @@ Future<PageNavigation> detectPageNavigation({
     }
   }
   lyricTexts.addAll(retryTexts);
+  lyricTexts.addAll(latinTexts);
   final allReadings = [...boxes, ...bandTexts];
   boxes = mergeNavigationTexts(boxes, bandTexts);
   final glyphs = <Map<String, dynamic>>[];

@@ -18,7 +18,8 @@ class PageStaves {
   final GrayImage image; // homr's preprocessed page, the coordinates of [staffs]
   final List<ScanStaff> staffs; // top to bottom
   final GrayImage? symbols; // Masks.symbols, in the coordinates of [image]
-  const PageStaves(this.image, this.staffs, [this.symbols]);
+  final GrayImage? heads; // Masks.notehead, in the coordinates of [image]
+  const PageStaves(this.image, this.staffs, [this.symbols, this.heads]);
   static final empty = PageStaves(GrayImage.blank(0, 0), const []);
 }
 
@@ -41,7 +42,7 @@ PageStaves pageStaves(
       m.notehead,
       page: m.image,
     );
-    return PageStaves(m.image, staffs, m.symbols);
+    return PageStaves(m.image, staffs, m.symbols, m.notehead);
   } on PageFailed {
     return PageStaves.empty;
   } on CvError {
@@ -49,13 +50,33 @@ PageStaves pageStaves(
   }
 }
 
+/// Ink is dark, so grow it with the minimum and shrink it with the maximum.
+GrayImage _closed(GrayImage image) => dilateRect(erodeRect(image, 3, 3), 3, 3);
+
+final _speckled = Expando<bool>();
+
+/// Whether the page's ink is broken up by a copier's dots. A filled notehead then shows paper inside and is read as a
+/// hollow one (만백성: quarters read as halves on every page), so such a page is read with its ink closed.
+/// Closing adds 2.6 to 5.7 % of the ink there and at most 1.0 % on the pages of nine ordinary scans.
+bool speckled(GrayImage page) => _speckled[page] ??= () {
+  final closed = _closed(page);
+  var ink = 0, filled = 0;
+  for (var i = 0; i < page.pixels.length; i++) {
+    if (page.pixels[i] < 128) {
+      ink++;
+    } else if (page.pixels[i] >= 160 && closed.pixels[i] < 128) {
+      filled++;
+    }
+  }
+  return filled > 0.025 * ink;
+}();
+
 /// The crop the encoder reads, or null on a degenerate crop, where raster.py catches cv2.error.
-Uint8List? staffCrop(int staffIndex, List<ScanStaff> staffs, GrayImage page, {bool closeInk = false}) {
+Uint8List? staffCrop(int staffIndex, List<ScanStaff> staffs, GrayImage page, {bool? closeInk}) {
   try {
     final crop = prepareStaffImage(staffIndex, staffs, page);
-    if (!closeInk) return crop;
-    // Ink is dark, so grow it with the minimum and shrink it with the maximum.
-    return dilateRect(erodeRect(GrayImage(canvasW, canvasH, crop), 3, 3), 3, 3).pixels;
+    if (!(closeInk ?? speckled(page))) return crop;
+    return _closed(GrayImage(canvasW, canvasH, crop)).pixels;
   } on CvError {
     return null;
   }
