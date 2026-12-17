@@ -14,6 +14,7 @@ import 'dart:typed_data';
 
 import 'package:omr_native/omr_native.dart';
 
+import 'back/head_match.dart';
 import 'back/back.dart';
 import 'back/reread.dart' show extendStaffEnds;
 import 'back/labels.dart' show labelStrips;
@@ -833,7 +834,7 @@ Future<void> _pageMain((SendPort, _PageInit) args) async {
           symbols: staves.symbols,
         );
         return {
-          'navigation': navigation.toJson(),
+          'navigation': {...navigation.toJson(), if (staves.heads case final heads?) 'heads': packHeads(heads)},
           'staffs': [for (final s in staffs) staffJson(s)],
           'crops': [
             for (final c in crops) c == null ? null : TransferableTypedData.fromList([c]),
@@ -1046,12 +1047,21 @@ class _LazyStaff implements StaffReader, VariantReader, MeasureBeam {
   int? _contextPage;
   _LazyStaff(this.models, [this.dir]);
   @override
-  List<StaffSymbol> read(int staffIndex, List<ScanStaff> staffs, GrayImage page) =>
-      (_m ??= models.openStaff()).read(staffIndex, staffs, page);
+  List<StaffSymbol> read(int staffIndex, List<ScanStaff> staffs, GrayImage page) {
+    final crop = staffCrop(staffIndex, staffs, page);
+    return crop == null ? const [] : (_m ??= models.openStaff()).readCrop(crop);
+  }
 
   List<StaffSymbol> readClosed(int pageIndex, int staffIndex) {
     final page = pages[pageIndex];
     final crop = staffCrop(staffIndex, page.staffs, page.image, closeInk: true);
+    return crop == null ? const [] : (_m ??= models.openStaff()).readCrop(crop);
+  }
+
+  /// [copy] of the page read with its ink closed where the page is read as it is, and as it is where it is closed.
+  List<StaffSymbol> readOtherInk(int pageIndex, int staffIndex, GrayImage copy) {
+    final page = pages[pageIndex];
+    final crop = staffCrop(staffIndex, page.staffs, copy, closeInk: !speckled(page.image));
     return crop == null ? const [] : (_m ??= models.openStaff()).readCrop(crop);
   }
 
@@ -1122,6 +1132,11 @@ Future<(String, int)> _back(_BackJob job) async {
       variants: reader,
       beam: reader,
       readClosedStaff: reader.readClosed,
+      readOtherInk: reader.readOtherInk,
+      headMask: (p) {
+        final saved = observations[p]['heads'] as String?;
+        return saved == null ? null : unpackHeads(saved, pages[p].image.width, pages[p].image.height);
+      },
       ocr: SavedLabels(labels),
       navigationPages: observations,
       title: job.title,
